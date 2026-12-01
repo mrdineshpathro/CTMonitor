@@ -8,6 +8,7 @@ Run:  python3 -m unittest test_ct_monitor -v
 
 from __future__ import annotations
 
+import argparse
 import io
 import json
 import tempfile
@@ -1215,6 +1216,412 @@ class LookupTests(unittest.TestCase):
     def test_lookup_bad_fingerprint_rejected(self) -> None:
         with self.assertRaises(SystemExit):
             parse(["lookup", "--sha256", "zz"])
+
+
+# ---------------------------------------------------------------------------
+# v2.2: lookup by crt.sh certificate id
+# ---------------------------------------------------------------------------
+
+
+class LookupIdTests(unittest.TestCase):
+    def test_lookup_by_id_queries_id_param(self) -> None:
+        ui, out, _ = plain_ui()
+        args = parse(["lookup", "--id", "555", "--no-color", "--retries", "0"])
+        with mock.patch.object(
+            m, "http_get", return_value=json.dumps(LOOKUP_ROWS).encode()
+        ) as http:
+            rc = m.run(args, ui)
+        self.assertEqual(rc, 0)
+        url = http.call_args[0][0]
+        self.assertIn("id=555", url)
+        text = out.getvalue()
+        self.assertIn("app.example.com", text)
+        self.assertIn("api.example.net", text)
+        self.assertIn("Certificate id 555", text)
+        self.assertIn("555", text)
+
+    def test_lookup_id_and_sha256_mutually_exclusive(self) -> None:
+        digest = "ab" * 32
+        with self.assertRaises(SystemExit):
+            parse(["lookup", "--sha256", digest, "--id", "5"])
+        with self.assertRaises(SystemExit):
+            parse(["lookup"])  # one target is required
+
+    def test_cert_id_arg_validation(self) -> None:
+        self.assertEqual(m.cert_id_arg("42"), 42)
+        for bad in ("abc", "0", "-3"):
+            with self.subTest(bad=bad):
+                with self.assertRaises(argparse.ArgumentTypeError):
+                    m.cert_id_arg(bad)
+
+
+# ---------------------------------------------------------------------------
+# v2.2: --valid-only filtering
+# ---------------------------------------------------------------------------
+
+
+VALIDITY_ROWS = [
+    {  # expired - dropped by --valid-only
+        "id": 1,
+        "issuer_name": "C=US, O=Test, CN=expired",
+        "name_value": "expired.example.com",
+        "common_name": "expired.example.com",
+        "not_before": "2020-01-01T00:00:00",
+        "not_after": "2020-04-01T00:00:00",
+        "sha256": "01" * 32,
+    },
+    {  # currently valid - kept
+        "id": 2,
+        "issuer_name": "C=US, O=Test, CN=live",
+        "name_value": "live.example.com",
+        "common_name": "live.example.com",
+        "not_before": "2026-01-01T00:00:00",
+        "not_after": "2099-01-01T00:00:00",
+        "sha256": "02" * 32,
+    },
+    {  # not yet valid - dropped
+        "id": 3,
+        "issuer_name": "C=US, O=Test, CN=future",
+        "name_value": "future.example.com",
+        "common_name": "future.example.com",
+        "not_before": "2098-01-01T00:00:00",
+        "not_after": "2099-01-01T00:00:00",
+        "sha256": "03" * 32,
+    },
+    {  # unknown dates - kept (absence of evidence)
+        "id": 4,
+        "issuer_name": None,
+        "name_value": "nodate.example.com",
+        "common_name": "nodate.example.com",
+        "not_before": None,
+        "not_after": None,
+        "sha256": "04" * 32,
+    },
+]
+
+
+class ValidOnlyTests(unittest.TestCase):
+    def test_valid_only_filters_expired_and_future(self) -> None:
+        ui, out, _ = plain_ui()
+        args = parse(
+            ["scan", "example.com", "--valid-only", "--no-color",
+             "--retries", "0", "--no-history"]
+        )
+        with mock.patch.object(
+            m, "http_get", return_value=json.dumps(VALIDITY_ROWS).encode()
+        ), mock.patch.object(m.time, "sleep"):
+            rc = m.run(args, ui)
+        self.assertEqual(rc, 0)
+        text = out.getvalue()
+        self.assertIn("live.example.com", text)
+        self.assertIn("nodate.example.com", text)
+        self.assertNotIn("expired.example.com", text)
+        self.assertNotIn("future.example.com", text)
+
+    def test_without_flag_expired_names_are_shown(self) -> None:
+        ui, out, _ = plain_ui()
+        args = parse(
+            ["scan", "example.com", "--no-color", "--retries", "0",
+             "--no-history"]
+        )
+        with mock.patch.object(
+            m, "http_get", return_value=json.dumps(VALIDITY_ROWS).encode()
+        ), mock.patch.object(m.time, "sleep"):
+            rc = m.run(args, ui)
+        self.assertEqual(rc, 0)
+        self.assertIn("expired.example.com", out.getvalue())
+
+    def test_record_is_currently_valid_helper(self) -> None:
+        now = m.datetime(2026, 6, 1, tzinfo=m.timezone.utc)
+
+        def rec(not_before, not_after):
+            return m.CertRecord(
+                name="x.example.com", base="example.com", wildcard=False,
+                source="crt.sh", observed_at="2026-01-01T00:00:00+00:00",
+                not_before=not_before, not_after=not_after,
+            )
+
+        self.assertTrue(m.record_is_currently_valid(rec(None, None), now))
+        self.assertTrue(m.record_is_currently_valid(
+            rec("2026-01-01T00:00:00", "2026-12-01T00:00:00"), now))
+        self.assertFalse(m.record_is_currently_valid(
+            rec(None, "2026-01-01T00:00:00"), now))   # expired
+        self.assertFalse(m.record_is_currently_valid(
+            rec("2026-12-01T00:00:00", None), now))   # not yet issued
+
+
+# ---------------------------------------------------------------------------
+# v2.2: diff command
+# ---------------------------------------------------------------------------
+
+
+class DiffTests(unittest.TestCase):
+    @staticmethod
+    def _snapshot(path: Path, names: list[str]) -> None:
+        payload = {
+            "generated_at": "2026-01-01T00:00:00+00:00",
+            "tool": "ct-monitor/test",
+            "results": {
+                "example.com": {
+                    "count": len(names),
+                    "names": [{"name": n, "wildcard": n.startswith("*.")}
+                              for n in names],
+                }
+            },
+        }
+        path.write_text(json.dumps(payload), encoding="utf-8")
+
+    def test_diff_against_json_snapshot(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            snap = Path(tmp) / "snap.json"
+            # Baseline: one name that still exists + one the scan won't return
+            self._snapshot(
+                snap, ["example.com", "ghost.example.com"]
+            )
+            ui, out, _ = plain_ui()
+            args = parse(
+                ["diff", "example.com", "--against", str(snap),
+                 "--no-color", "--retries", "0", "--no-history"]
+            )
+            with mock.patch.object(m, "http_get", fake_http_static), \
+                    mock.patch.object(m.time, "sleep"):
+                rc = m.run(args, ui)
+            self.assertEqual(rc, 0)
+            text = out.getvalue()
+            self.assertIn("Diff: example.com", text)
+            self.assertIn("ghost.example.com", text)   # gone
+            self.assertIn("api.example.com", text)     # added
+            self.assertNotIn("notexample.com", text)
+            self.assertIn("Diff summary", text)
+            self.assertIn("Added", text)
+
+    def test_diff_against_history_and_fail_on_diff(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = Path(tmp) / "hist.db"
+            with m.HistoryDB(db_path) as db:
+                db.record_entries(
+                    "example.com",
+                    [m.NameEntry(
+                        name="app.example.com", base="example.com",
+                        wildcard=False, certs=1, source="crt.sh",
+                        observed_at="2026-11-01T10:00:00+00:00",
+                    )],
+                )
+            ui, out, _ = plain_ui()
+            args = parse(
+                ["diff", "example.com", "--fail-on-diff",
+                 "--retries", "0", "--db", str(db_path), "--no-color"]
+            )
+            with mock.patch.object(m, "http_get", fake_http_static), \
+                    mock.patch.object(m.time, "sleep"):
+                rc = m.run(args, ui)
+            self.assertEqual(rc, m.EXIT_NEW_NAMES)
+            text = out.getvalue()
+            self.assertIn("local history", text)
+            self.assertIn("Diff summary", text)
+            self.assertIn("api.example.com", text)     # added
+            self.assertNotIn("app.example.com", text)  # matched baseline
+
+    def test_diff_no_differences_with_fail_flag(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            snap = Path(tmp) / "snap.json"
+            # First run: export the scan, then diff against that snapshot.
+            ui1, _, _ = plain_ui()
+            with mock.patch.object(m, "http_get", fake_http_static), \
+                    mock.patch.object(m.time, "sleep"):
+                args1 = parse(
+                    ["scan", "example.com", "--no-color", "--retries", "0",
+                     "--no-history", "-o", str(snap), "-f", "json"]
+                )
+                self.assertEqual(m.run(args1, ui1), 0)
+
+            ui2, out2, _ = plain_ui()
+            args2 = parse(
+                ["diff", "example.com", "--against", str(snap),
+                 "--fail-on-diff", "--no-color", "--retries", "0",
+                 "--no-history"]
+            )
+            with mock.patch.object(m, "http_get", fake_http_static), \
+                    mock.patch.object(m.time, "sleep"):
+                rc = m.run(args2, ui2)
+            self.assertEqual(rc, 0)
+            self.assertIn("no differences", out2.getvalue())
+
+    def test_diff_missing_baseline_file(self) -> None:
+        ui, _, _ = plain_ui()
+        args = parse(
+            ["diff", "example.com", "--against", "/nonexistent/snap.json",
+             "--no-color", "--retries", "0", "--no-history"]
+        )
+        with self.assertRaises(m.CTError) as ctx:
+            m.run(args, ui)
+        self.assertIn("baseline file not found", str(ctx.exception))
+
+    def test_load_snapshot_txt_and_csv(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            txt = Path(tmp) / "snap.txt"
+            txt.write_text(
+                "# ct_monitor export\n"
+                "## example.com (2 names; source: crt.sh)\n"
+                "example.com\n"
+                "*.example.com\n",
+                encoding="utf-8",
+            )
+            snap = m.load_snapshot(str(txt))
+            self.assertEqual(
+                snap["example.com"], {"example.com", "*.example.com"}
+            )
+
+            csv_path = Path(tmp) / "snap.csv"
+            csv_path.write_text(
+                "domain,name,wildcard\n"
+                "example.com,api.example.com,false\n"
+                "example.com,www.example.com,false\n",
+                encoding="utf-8",
+            )
+            snap_csv = m.load_snapshot(str(csv_path))
+            self.assertEqual(
+                snap_csv["example.com"],
+                {"api.example.com", "www.example.com"},
+            )
+
+
+# ---------------------------------------------------------------------------
+# v2.2: export to stdout (-o -)
+# ---------------------------------------------------------------------------
+
+
+class ExportStdoutTests(unittest.TestCase):
+    def test_export_command_stdout_is_pipe_clean(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = Path(tmp) / "hist.db"
+            with m.HistoryDB(db_path) as db:
+                db.record_entries(
+                    "example.com",
+                    [m.NameEntry(
+                        name="app.example.com", base="example.com",
+                        wildcard=False, certs=1, source="crt.sh",
+                        observed_at="2026-12-01T10:00:00+00:00",
+                    )],
+                )
+            ui, ui_out, _ = plain_ui()
+            stdout = io.StringIO()
+            with mock.patch.object(m, "make_ui", return_value=ui), \
+                    redirect_stdout(stdout):
+                rc = m.main(
+                    ["export", "--db", str(db_path), "-o", "-", "-f", "json"]
+                )
+            self.assertEqual(rc, 0)
+            data = json.loads(stdout.getvalue())
+            self.assertIn("example.com", data["results"])
+            self.assertNotIn("C T   M O N I T O R", stdout.getvalue())
+            self.assertIn("Exported", ui_out.getvalue())
+
+
+# ---------------------------------------------------------------------------
+# v2.2: --log JSONL audit trail
+# ---------------------------------------------------------------------------
+
+
+class LogTests(unittest.TestCase):
+    def test_watch_once_writes_jsonl_log(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = Path(tmp) / "hist.db"
+            log_path = Path(tmp) / "new.jsonl"
+            with m.HistoryDB(db_path) as db:
+                db.record_entries(
+                    "example.com",
+                    [m.NameEntry(
+                        name="app.example.com", base="example.com",
+                        wildcard=False, certs=1, source="crt.sh",
+                        observed_at="2026-11-01T10:00:00+00:00",
+                    )],
+                )
+            ui, _, _ = plain_ui()
+            args = parse(
+                ["watch", "example.com", "--once", "--fail-on-new",
+                 "--log", str(log_path), "--retries", "0",
+                 "--db", str(db_path), "--no-color"]
+            )
+            with mock.patch.object(m, "http_get", fake_http_static), \
+                    mock.patch.object(m.time, "sleep"):
+                rc = m.run(args, ui)
+            self.assertEqual(rc, m.EXIT_NEW_NAMES)
+            lines = log_path.read_text(encoding="utf-8").splitlines()
+            self.assertTrue(lines)
+            events = [json.loads(line) for line in lines]
+            names = {e["name"] for e in events}
+            self.assertIn("api.example.com", names)
+            self.assertNotIn("app.example.com", names)  # not new
+            for event in events:
+                self.assertEqual(event["event"], "new_name")
+                self.assertEqual(event["domain"], "example.com")
+                self.assertTrue(event["ts"])
+
+    def test_log_untouched_when_no_new_names(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = Path(tmp) / "hist.db"
+            log_path = Path(tmp) / "new.jsonl"
+            ui, _, _ = plain_ui()
+            args = parse(
+                ["watch", "example.com", "--once",
+                 "--log", str(log_path), "--retries", "0",
+                 "--db", str(db_path), "--no-color"]
+            )
+            # First run: baseline, nothing new -> no log file.
+            with mock.patch.object(m, "http_get", fake_http_static), \
+                    mock.patch.object(m.time, "sleep"):
+                rc = m.run(args, ui)
+            self.assertEqual(rc, 0)
+            self.assertFalse(log_path.exists())
+
+
+# ---------------------------------------------------------------------------
+# v2.2: stats issuer breakdown
+# ---------------------------------------------------------------------------
+
+
+class StatsIssuerTests(unittest.TestCase):
+    def test_stats_shows_top_issuers(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = Path(tmp) / "hist.db"
+            now = m.datetime.now(m.timezone.utc)
+            observed = (now - m.timedelta(hours=1)).isoformat(
+                timespec="seconds"
+            )
+            with m.HistoryDB(db_path) as db:
+                db.record_entries("example.com", [
+                    m.NameEntry(
+                        name="a.example.com", base="example.com",
+                        wildcard=False, certs=1, source="crt.sh",
+                        observed_at=observed,
+                        issuer="C=US, O=Let's Encrypt, CN=R11",
+                    ),
+                    m.NameEntry(
+                        name="b.example.com", base="example.com",
+                        wildcard=False, certs=1, source="crt.sh",
+                        observed_at=observed,
+                        issuer="C=US, O=Let's Encrypt, CN=R11",
+                    ),
+                    m.NameEntry(
+                        name="c.example.com", base="example.com",
+                        wildcard=False, certs=1, source="crt.sh",
+                        observed_at=observed,
+                        issuer="C=US, O=Google Trust Services, CN=WE2",
+                    ),
+                ])
+            ui, out, _ = plain_ui()
+            args = parse(["stats", "--db", str(db_path), "--no-color"])
+            rc = m.run(args, ui)
+            self.assertEqual(rc, 0)
+            text = out.getvalue()
+            self.assertIn("Top issuers", text)
+            self.assertIn("Let's Encrypt", text)
+            self.assertIn("Google Trust Services", text)
+            # Sorted by count: Let's Encrypt (2) before Google (1).
+            self.assertLess(
+                text.index("Let's Encrypt"), text.index("Google Trust")
+            )
 
 
 if __name__ == "__main__":

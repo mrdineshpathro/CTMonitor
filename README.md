@@ -2,7 +2,7 @@
 
 ![CT Monitor logo](logo.png)
 
-**v2.1.0** — a passive, stdlib-first CLI that discovers certificate names for
+**v2.2.0** — a passive, stdlib-first CLI that discovers certificate names for
 your domains from public Certificate Transparency (CT) logs, monitors them for
 new discoveries, and keeps a local SQLite history.
 
@@ -12,13 +12,24 @@ new discoveries, and keeps a local SQLite history.
   exponential backoff on 429/timeouts, never hammers the source.
 - **Plain `python3`** — stdlib only; Rich is an *optional* pretty-printer.
 
+## New in v2.2
+
+| Feature | What it does |
+| --- | --- |
+| `diff` | Compare a fresh scan against a saved export (`--against`) or your local history; `--fail-on-diff` exits **10** on differences |
+| `lookup --id N` | Fetch one certificate by its crt.sh id (alternative to `--sha256`) |
+| `--valid-only` | Keep only names on certificates inside their validity window (unknown dates are kept) |
+| `export -o -` | Export history JSON/CSV/TXT to **stdout** — pipe-clean, UI goes to stderr |
+| `watch --log FILE` | Append every newly discovered name to a local JSONL audit log |
+| `stats` issuers | "Top issuers" breakdown added to the history statistics |
+
 ## New in v2.1
 
 | Feature | What it does |
 | --- | --- |
 | `watch --once --fail-on-new` | Single scripted check; exit code **10** when new names appear (cron/CI friendly) |
 | `--grep REGEX` | Filter scan/watch output to names matching a regular expression |
-| `-o -` | Export JSON/CSV/TXT to **stdout** while all UI chatter moves to stderr — pipe-clean |
+| `-o -` | Export scan results to stdout while all UI chatter moves to stderr |
 | `expiry` | Certificates in local history expiring (or expired) within N days, most urgent first |
 | `stats` | History totals + names added in the last 7 days |
 | `lookup --sha256 HEX` | Fetch one certificate by fingerprint and show **all** of its names + details |
@@ -43,8 +54,9 @@ No API keys, no accounts, no credentials — CT logs are public.
 scan      scan domains once for CT names (default command)
 watch     poll periodically; report only newly observed names
 history   view locally stored observations
-export    export stored history to txt/json/csv
-lookup    fetch one certificate by SHA-256 fingerprint
+export    export stored history to txt/json/csv (or '-' for stdout)
+diff      compare a fresh scan against a snapshot or history
+lookup    fetch one certificate by SHA-256 fingerprint or crt.sh id
 expiry    show history certificates expiring soon
 stats     summary statistics for local history
 sources   list available public CT sources
@@ -59,11 +71,16 @@ sources   list available public CT sources
 python3 ct_monitor.py example.com other.org
 python3 ct_monitor.py scan --domains-file domains.txt
 python3 ct_monitor.py scan example.com --grep '^api'        # only api.* names
+python3 ct_monitor.py scan example.com --valid-only         # skip expired certs
 python3 ct_monitor.py scan example.com --watch --interval 300
 ```
 
 Useful options: `--timeout SECONDS`, `--retries N` (backoff on 429/timeouts),
 `--source crt.sh`, `--no-history`, `--db PATH`, `-o FILE`, `-f txt|json|csv`.
+
+`--valid-only` drops records that are provably outside their validity window
+(expired or not yet issued). Records with unknown dates are **kept** — CT logs
+may omit them, and absence of evidence is not evidence of expiry.
 
 ### Watch (continuous and one-shot)
 
@@ -74,19 +91,41 @@ python3 ct_monitor.py watch example.com --interval 300
 # One-shot for scripts/CI: baseline first run, report new names after that
 python3 ct_monitor.py watch example.com --once --fail-on-new
 echo $?    # 10 = new names found, 0 = clean, 1 = error
+
+# Audit log: every new discovery appended as one JSON line
+python3 ct_monitor.py watch example.com --once --log new-names.jsonl
 ```
 
 `watch --once` compares against your local history (it establishes a baseline
 when a domain has no history yet). `--fail-on-new` requires `--once`.
 
+### Diff against a snapshot or history
+
+```bash
+# Save a snapshot today...
+python3 ct_monitor.py scan example.com -o snap.json
+
+# ...and see what changed next week (added / gone)
+python3 ct_monitor.py diff example.com --against snap.json
+
+# Or diff straight against your local history (default baseline)
+python3 ct_monitor.py diff example.com --fail-on-diff
+echo $?    # 10 = differences found
+```
+
+Baselines can be any previous export (`.json`, `.csv`, or `.txt`).
+“Gone” means present in the baseline but not returned by this scan — CT query
+results can vary between runs, so treat “gone” as “not seen this time”, not as
+deletion.
+
 ### Pipe-clean exports (`-o -`)
 
 With `-o -` every banner, table, and status line moves to **stderr**, so stdout
-carries only the exported data:
+carries only the exported data — for both `scan` and `export`:
 
 ```bash
 python3 ct_monitor.py scan example.com -o - --format json | jq '.results'
-python3 ct_monitor.py scan example.com -o - --format csv  | column -s, -t
+python3 ct_monitor.py export example.com -o - -f csv | column -s, -t
 ```
 
 ### History, expiry, stats
@@ -96,21 +135,23 @@ python3 ct_monitor.py history example.com                 # all known names
 python3 ct_monitor.py history example.com --since 7d      # first seen ≤ 7 days
 python3 ct_monitor.py expiry --days 30                    # expiring soon
 python3 ct_monitor.py expiry example.com --days 7         # per-domain
-python3 ct_monitor.py stats                               # totals + recent adds
+python3 ct_monitor.py stats                               # totals, recent, issuers
 python3 ct_monitor.py export example.com -o names.json
 ```
 
 History is stored in SQLite at `~/.local/share/ctmonitor/ctmonitor.db`
 (override with `--db PATH`, disable with `--no-history`).
 
-### Fingerprint lookup
+### Fingerprint / id lookup
 
 ```bash
 python3 ct_monitor.py lookup --sha256 <64-hex-characters>
+python3 ct_monitor.py lookup --id 123456
 ```
 
-Shows every name on that exact certificate (no domain filter — a fingerprint
-identifies one certificate) plus issuer, validity window, and cert ID.
+Shows every name on that exact certificate (no domain filter — one
+certificate, all its SANs) plus issuer, validity window, and cert ID. Exactly
+one of `--sha256` / `--id` is required.
 
 ## Exit codes
 
@@ -119,7 +160,7 @@ identifies one certificate) plus issuer, validity window, and cert ID.
 | 0 | Success (including Ctrl+C during watch) |
 | 1 | Error (network, rate limited, malformed response, history failure) |
 | 2 | Usage error (bad domain, interval, regex, fingerprint, output path) |
-| 10 | New names found — `watch --once --fail-on-new` |
+| 10 | New names / differences found — `watch --once --fail-on-new`, `diff --fail-on-diff` |
 | 130 | Interrupted (SIGINT outside watch) |
 
 ## Output & colors
@@ -145,17 +186,18 @@ crawl websites. Use it only on domains you own or are authorized to monitor.
 python3 -m unittest test_ct_monitor -v
 ```
 
-69 tests — all network mocked (no real CT queries), covering normalization,
-aggregation, HTTP error paths, exports, SQLite history, every command,
-validation, and the v2.1 features (grep, stdout export, watch-once exit 10,
-expiry, stats, lookup, `--since`).
+84 tests — all network mocked (no real CT queries), covering normalization,
+aggregation, HTTP error paths, exports (file and stdout), SQLite history,
+every command, validation, and the v2.1 + v2.2 features (grep, stdout export,
+watch-once exit 10, expiry, stats + issuers, lookup by fingerprint and id,
+`--since`, `diff`, `--valid-only`, JSONL logging).
 
 ## Sample output
 
 Rich scan (colors auto-off when piped; `COLUMNS=100`):
 
 ```text
-╭─────────────────────────────── ct_monitor v2.1.0 ────────────────────────────────╮
+╭─────────────────────────────── ct_monitor v2.2.0 ────────────────────────────────╮
 │                                       C T   M O N I T O R                        │
 │                             Passive Certificate Transparency Monitor             │
 ╰──────────────────────────────────────────────────────────────────────────────────╯
@@ -191,28 +233,35 @@ Rich scan (colors auto-off when piped; `COLUMNS=100`):
 ╰──────────────────────────────────────────────────────────────────────────────────╯
 ```
 
-`watch --once --fail-on-new` (plain UI, exit code 10):
+`diff example.com --against snap.json` (plain UI):
 
 ```text
 ==============================================================
   C T   M O N I T O R
-  Passive Certificate Transparency Monitor v2.1.0
+  Passive Certificate Transparency Monitor v2.2.0
 ==============================================================
-[*] Single check: crt.sh for 1 domain(s) ...
+[*] Diffing a fresh crt.sh scan against snap.json
 [*] Querying crt.sh for: example.com
   query pattern: %.example.com
   query pattern: example.com
-[+] example.com: 5 newly discovered name(s):
 
-  example.com
-  Name              W  Issuer         Valid from  Valid until  Certs  ID
-  ----------------  -  -------------  ----------  -----------  -----  ------
-  example.com       -  Let's Encrypt  2026-10-01  2027-01-01   1      424242
-  *.example.com     *  Let's Encrypt  2026-10-01  2027-01-01   1      424242
-  api.example.com   -  Let's Encrypt  2026-10-01  2027-02-08   2      424242
-  mail.example.com  -  Let's Encrypt  2026-10-01  2027-01-01   1      424242
-  www.example.com   -  Let's Encrypt  2026-10-01  2027-01-01   1      424242
-  Source: crt.sh  |  Observed: 2026-12-01 10:49:03 UTC  |  green = new  |  * = wildcard
+  Diff: example.com
+  Change  Name
+  ------  -----------------
+  added   *.example.com
+  added   api.example.com
+  added   app.example.com
+  added   mail.example.com
+  added   www.example.com
+  gone    ghost.example.com
+
+  Diff summary
+  ----------------------------------------------
+  Source                    crt.sh
+  Baseline                  snap.json
+  Domains                   1
+  Added                     5
+  Gone (not seen this time) 1
 
 --------------------------------------------------------------
 Note: CT records are public records and may be incomplete;
@@ -223,51 +272,48 @@ Instagram: https://www.instagram.com/mr_dineshpatro
 Buy me a coffee: https://buymeacoffee.com/mrdineshpathro
 ```
 
-`expiry --days 30` (plain UI):
+`watch example.com --once --fail-on-new --log new-names.jsonl` writes one JSON
+line per discovery (exit code 10):
 
-```text
-  Expiring certificates
-  Domain       Name                   Expires     Days  Issuer
-  -----------  ---------------------  ----------  ----  -------------
-  example.com  old.example.com        2026-11-21  -11   Let's Encrypt
-  example.com  soon.example.com       2026-12-06  4     Let's Encrypt
-  example.com  *.staging.example.com  2026-12-13  11    Let's Encrypt
-  example.com  mid.example.com        2026-12-21  19    Let's Encrypt
-  Window: next 30 day(s)  |  red <= 7 days, amber <= 30 days, negative = already expired
-
-  Expiry summary
-  ----------------------------------------------
-  Window                next 30 day(s)
-  Matches               4
-  Already expired       1
-  Expiring in <= 7 days 1
-  Most urgent           example.com old.example.com (-11 days)
+```json
+{"ts": "2026-12-01T11:28:47+00:00", "event": "new_name", "tool": "ct-monitor/2.2.0", "domain": "example.com", "name": "api.example.com", "wildcard": false, "source": "crt.sh", "certs": 2}
 ```
 
-`lookup --sha256 …` (plain UI):
+`stats` with the issuer breakdown (plain UI):
 
 ```text
-[*] Looking up SHA-256 abab…ab on crt.sh ...
-  query: sha256 fingerprint lookup
-
-  Certificate abababababababab…
-  Name                W  Issuer         Valid from  Valid until  Certs  ID
-  ------------------  -  -------------  ----------  -----------  -----  ------
-  api.example.com     -  Let's Encrypt  2026-10-01  2026-12-31   1      999001
-  app.example.com     -  Let's Encrypt  2026-10-01  2026-12-31   1      999001
-  portal.example.com  -  Let's Encrypt  2026-10-01  2026-12-31   1      999001
-  Source: crt.sh  |  Observed: 2026-12-01 10:49:03 UTC
-
-  Certificate details
+  History statistics
   ----------------------------------------------
-  SHA-256      abababababababababababababababababababababababababababababababab
-  Issuer       C=US, O=Let's Encrypt, CN=R11
-  Valid from   2026-10-01T00:00:00
-  Valid until  2026-12-31T23:59:59
-  Cert ID      999001
-  Names        3
-  Source       crt.sh
-  Observed     2026-12-01 10:49:03 UTC
+  Domains               1
+  Names tracked         4 (0 wildcard)
+  First observation     2026-12-01 11:28:47 UTC
+  Last observation      2026-12-01 11:28:47 UTC
+  Added in last 7 days  4
+
+  New in the last 7 days
+  Domain       Name                First seen
+  -----------  ------------------  -----------------------
+  example.com  example.com         2026-12-01 10:28:47 UTC
+  example.com  api.example.com     2026-12-01 10:28:47 UTC
+  example.com  mail.example.com    2026-12-01 10:28:47 UTC
+  example.com  portal.example.com  2026-12-01 10:28:47 UTC
+
+  Top issuers
+  Issuer                 Names
+  ---------------------  -----
+  Let's Encrypt          3
+  Google Trust Services  1
+```
+
+`scan example.com --valid-only` (plain UI) — expired name dropped, unknown
+dates kept:
+
+```text
+  example.com
+  Name              W  Issuer  Valid from  Valid until  Certs  ID
+  ----------------  -  ------  ----------  -----------  -----  --
+  live.example.com  -  Test    2026-01-01  2099-01-01   1      1
+  Source: crt.sh  |  Observed: 2026-12-01 11:28:47 UTC
 ```
 
 Pipe-clean JSON (`-o - --format json`):

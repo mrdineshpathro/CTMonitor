@@ -63,7 +63,7 @@ try:  # Rich is optional; everything works without it.
 except ImportError:  # pragma: no cover - exercised only without Rich
     RICH_AVAILABLE = False
 
-__version__ = "2.1.0"
+__version__ = "2.2.0"
 
 # ---------------------------------------------------------------------------
 # Constants
@@ -88,7 +88,7 @@ MIN_INTERVAL = 60  # seconds - be polite to public CT services
 QUERY_PAUSE_SECONDS = 1.0  # pause between query patterns / domains
 RETRYABLE_HTTP_CODES = {408, 425, 429, 500, 502, 503, 504}
 OUTPUT_FORMATS = ("txt", "json", "csv")
-COMMANDS = ("scan", "watch", "history", "export", "sources",
+COMMANDS = ("scan", "watch", "history", "export", "diff", "sources",
             "lookup", "expiry", "stats")
 
 # Exit code used by `watch --once --fail-on-new` so scripts/CI can react.
@@ -349,6 +349,32 @@ def display_name(base: str, wildcard: bool) -> str:
     return ("*." if wildcard else "") + base
 
 
+def record_is_currently_valid(
+    record: CertRecord, now: datetime | None = None
+) -> bool:
+    """True unless the record is provably outside its validity window.
+
+    Records with unknown dates are kept: CT logs may omit them, and
+    absence of evidence is not evidence of expiry.
+    """
+    now = now or datetime.now(timezone.utc)
+    checks = ((record.not_after, "expired"), (record.not_before, "future"))
+    for raw, mode in checks:
+        if not raw:
+            continue
+        try:
+            stamp = datetime.fromisoformat(raw)
+        except ValueError:
+            continue
+        if stamp.tzinfo is None:
+            stamp = stamp.replace(tzinfo=timezone.utc)
+        if mode == "expired" and stamp < now:
+            return False
+        if mode == "future" and stamp > now:
+            return False
+    return True
+
+
 def aggregate_names(records: Iterable[CertRecord], domain: str) -> list[NameEntry]:
     """Deduplicate by name and merge certificate details for display."""
     grouped: dict[str, list[CertRecord]] = {}
@@ -603,6 +629,23 @@ class CrtShSource(CTSource):
                     records.append(record)
         return records
 
+    def _records_unfiltered(
+        self, rows: list[dict], observed_at: str
+    ) -> list[CertRecord]:
+        """Parse rows without a domain filter (single-certificate lookups)."""
+        records: list[CertRecord] = []
+        seen: set[tuple[str, str]] = set()
+        for row in rows:
+            if not isinstance(row, dict):
+                continue
+            for record in self._records_from_row(row, None, observed_at):
+                key = (record.name, record.cert_id or record.sha256 or "")
+                if key in seen:
+                    continue
+                seen.add(key)
+                records.append(record)
+        return records
+
     def fetch_by_sha256(
         self, digest: str, *, timeout: float, retries: int, ui: "UI"
     ) -> list[CertRecord]:
@@ -616,19 +659,17 @@ class CrtShSource(CTSource):
         url = f"{self.endpoint}?{params}"
         ui.note("  query: sha256 fingerprint lookup")
         rows = fetch_json(url, timeout, retries, ui)
-        observed_at = utc_now_iso()
-        records: list[CertRecord] = []
-        seen: set[tuple[str, str]] = set()
-        for row in rows:
-            if not isinstance(row, dict):
-                continue
-            for record in self._records_from_row(row, None, observed_at):
-                key = (record.name, record.cert_id or record.sha256 or "")
-                if key in seen:
-                    continue
-                seen.add(key)
-                records.append(record)
-        return records
+        return self._records_unfiltered(rows, utc_now_iso())
+
+    def fetch_by_id(
+        self, cert_id: int, *, timeout: float, retries: int, ui: "UI"
+    ) -> list[CertRecord]:
+        """Look up one certificate by its crt.sh id (passive)."""
+        params = urllib.parse.urlencode({"id": str(cert_id), "output": "json"})
+        url = f"{self.endpoint}?{params}"
+        ui.note(f"  query: certificate id {cert_id}")
+        rows = fetch_json(url, timeout, retries, ui)
+        return self._records_unfiltered(rows, utc_now_iso())
 
 
 SOURCES: dict[str, type[CTSource]] = {
@@ -916,6 +957,15 @@ class HistoryDB:
         ).fetchall()
         return [dict(row) for row in rows]
 
+    def issuer_counts(self, limit: int = 5) -> list[dict]:
+        rows = self.conn.execute(
+            "SELECT issuer, COUNT(*) AS n FROM observations "
+            "WHERE issuer IS NOT NULL AND issuer != '' "
+            "GROUP BY issuer ORDER BY n DESC, issuer LIMIT ?",
+            (max(1, limit),),
+        ).fetchall()
+        return [dict(row) for row in rows]
+
     def entries_for(self, domain: str, limit: int = 100_000) -> list[NameEntry]:
         """Rows for *domain* as NameEntry objects (for the export command)."""
         out: list[NameEntry] = []
@@ -1100,6 +1150,40 @@ def resolve_format(args: argparse.Namespace) -> str:
         if ext in OUTPUT_FORMATS:
             return ext
     return "txt"
+
+
+def append_jsonl(path_str: str, payload: dict) -> None:
+    """Append one JSON line to a local audit log (creates parent dirs)."""
+    path = Path(path_str)
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with path.open("a", encoding="utf-8") as handle:
+            handle.write(json.dumps(payload, ensure_ascii=False) + "\n")
+    except OSError as exc:
+        raise CTError(f"cannot write log file {path}: {exc}") from exc
+
+
+def _log_new_names(
+    args: argparse.Namespace, domain: str, entries: Sequence[NameEntry]
+) -> None:
+    """Write each newly discovered name to the --log JSONL file."""
+    log_path = getattr(args, "log", None)
+    if not log_path:
+        return
+    for entry in entries:
+        append_jsonl(
+            log_path,
+            {
+                "ts": utc_now_iso(),
+                "event": "new_name",
+                "tool": f"ct-monitor/{__version__}",
+                "domain": domain,
+                "name": entry.name,
+                "wildcard": entry.wildcard,
+                "source": entry.source,
+                "certs": entry.certs,
+            },
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -1595,6 +1679,19 @@ def sha256_arg(raw: str) -> str:
     return value
 
 
+def cert_id_arg(raw: str) -> int:
+    """Validate a crt.sh certificate id (positive integer)."""
+    try:
+        value = int(raw)
+    except ValueError:
+        raise argparse.ArgumentTypeError(
+            f"certificate id must be a positive integer, got {raw!r}"
+        ) from None
+    if value <= 0:
+        raise argparse.ArgumentTypeError("certificate id must be > 0")
+    return value
+
+
 def days_arg(raw: str) -> int:
     try:
         value = int(raw)
@@ -1691,6 +1788,7 @@ def build_parser() -> argparse.ArgumentParser:
             "  watch     poll and report only newly observed names\n"
             "  history   view locally stored observations\n"
             "  export    export stored history to txt/json/csv\n"
+            "  diff      compare a fresh scan against a snapshot/history\n"
             "  lookup    fetch one certificate by SHA-256 fingerprint\n"
             "  expiry    show history certificates expiring soon\n"
             "  stats     summary statistics for local history\n"
@@ -1709,10 +1807,16 @@ def build_parser() -> argparse.ArgumentParser:
             "  python3 ct_monitor.py expiry --days 30\n"
             "  python3 ct_monitor.py stats\n"
             "  python3 ct_monitor.py lookup --sha256 <64-hex-chars>\n"
-            "  python3 ct_monitor.py export example.com -o names.json\n"
+            "  python3 ct_monitor.py export example.com -o - -f json\n"
+            "  python3 ct_monitor.py diff example.com --against snap.json\n"
+            "  python3 ct_monitor.py diff example.com --fail-on-diff\n"
+            "  python3 ct_monitor.py scan example.com --valid-only\n"
+            "  python3 ct_monitor.py watch example.com --once --log new.jsonl\n"
+            "  python3 ct_monitor.py lookup --id 123456\n"
             "\n"
-            "exit codes: 0 ok, 1 error, 2 usage, 10 new names found "
-            "(watch --once --fail-on-new), 130 interrupted\n"
+            "exit codes: 0 ok, 1 error, 2 usage, 10 new names/differences "
+            "found (watch --once --fail-on-new, diff --fail-on-diff), "
+            "130 interrupted\n"
             "\n"
             f"{DISCLAIMER}\n"
             "\n"
@@ -1764,6 +1868,11 @@ def build_parser() -> argparse.ArgumentParser:
         help="only show names matching this regular expression "
              "(case-insensitive)",
     )
+    p_scan.add_argument(
+        "--valid-only", action="store_true",
+        help="only names on certificates inside their validity window "
+             "(records with unknown dates are kept)",
+    )
 
     p_watch = sub.add_parser(
         "watch",
@@ -1811,6 +1920,16 @@ def build_parser() -> argparse.ArgumentParser:
         help="with --once: exit with code 10 when new names are found "
              "(for scripts/CI)",
     )
+    p_watch.add_argument(
+        "--valid-only", action="store_true",
+        help="only names on certificates inside their validity window "
+             "(records with unknown dates are kept)",
+    )
+    p_watch.add_argument(
+        "--log", metavar="FILE", default=None,
+        help="append newly discovered names to FILE as JSON lines "
+             "(local audit log)",
+    )
 
     p_history = sub.add_parser(
         "history",
@@ -1846,11 +1965,44 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_export.add_argument(
         "-o", "--output", metavar="FILE", required=True,
-        help="output file (required)",
+        help="output file (required); use '-' to write to stdout",
     )
     p_export.add_argument(
         "-f", "--format", choices=OUTPUT_FORMATS, default=None,
         help="export format (default: inferred from extension, else txt)",
+    )
+
+    p_diff = sub.add_parser(
+        "diff",
+        parents=[common],
+        help="compare a fresh scan against a snapshot or history",
+        description="Scan domains and compare the names found against a "
+                    "previous export file (--against) or the local history. "
+                    "'gone' means present in the baseline but not returned "
+                    "by this scan - CT query results can vary between "
+                    "runs.",
+    )
+    p_diff.add_argument(
+        "domains", nargs="*", metavar="DOMAIN", type=domain_arg,
+        help="one or more domains to compare",
+    )
+    p_diff.add_argument(
+        "--domains-file", "-F", metavar="FILE", default=None,
+        help="read domains from FILE (one per line, '#' comments allowed)",
+    )
+    p_diff.add_argument(
+        "--against", metavar="FILE", default=None,
+        help="baseline export file (json, csv, or txt); "
+             "default: local history",
+    )
+    p_diff.add_argument(
+        "--fail-on-diff", action="store_true",
+        help="exit with code 10 when differences are found",
+    )
+    p_diff.add_argument(
+        "--valid-only", action="store_true",
+        help="only names on certificates inside their validity window "
+             "(records with unknown dates are kept)",
     )
 
     p_lookup = sub.add_parser(
@@ -1861,9 +2013,14 @@ def build_parser() -> argparse.ArgumentParser:
                     "SHA-256 fingerprint and show all of its names plus "
                     "certificate details.",
     )
-    p_lookup.add_argument(
-        "--sha256", type=sha256_arg, required=True, metavar="HEX",
+    lookup_target = p_lookup.add_mutually_exclusive_group(required=True)
+    lookup_target.add_argument(
+        "--sha256", type=sha256_arg, metavar="HEX",
         help="certificate SHA-256 fingerprint (64 hex characters)",
+    )
+    lookup_target.add_argument(
+        "--id", type=cert_id_arg, metavar="N",
+        help="crt.sh certificate id (positive integer)",
     )
 
     p_expiry = sub.add_parser(
@@ -1929,6 +2086,10 @@ def _fetch_domains(
             ui.error(f"{domain}: {exc}")
             failures += 1
             continue
+        if getattr(args, "valid_only", False):
+            records = [
+                r for r in records if record_is_currently_valid(r)
+            ]
         entries = aggregate_names(records, domain)
         grep = getattr(args, "grep", None)
         if grep:
@@ -2059,6 +2220,7 @@ def cmd_watch_once(args: argparse.Namespace, ui: "UI") -> int:
                         "name(s):"
                     )
                     ui.records_table(domain, fresh, new=True)
+                    _log_new_names(args, domain, fresh)
                 else:
                     ui.info(
                         f"{domain}: no new names "
@@ -2079,6 +2241,129 @@ def cmd_watch_once(args: argparse.Namespace, ui: "UI") -> int:
             db.close()
 
 
+def load_snapshot(path_str: str) -> dict[str, set[str]]:
+    """Load domain -> names from a previous export (json, csv, or txt)."""
+    path = Path(path_str)
+    if not path.is_file():
+        raise CTError(f"baseline file not found: {path_str}")
+    try:
+        text = path.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError) as exc:
+        raise CTError(f"cannot read baseline file {path_str}: {exc}") from exc
+
+    out: dict[str, set[str]] = {}
+    suffix = path.suffix.lower()
+
+    if suffix == ".json":
+        try:
+            data = json.loads(text)
+        except json.JSONDecodeError as exc:
+            raise CTError(f"baseline file is not valid JSON: {exc}") from exc
+        results = data.get("results") if isinstance(data, dict) else None
+        if not isinstance(results, dict):
+            raise CTError("baseline JSON has no 'results' object")
+        for domain, payload in results.items():
+            names = payload.get("names") if isinstance(payload, dict) else None
+            out[str(domain)] = {
+                str(item.get("name"))
+                for item in (names or [])
+                if isinstance(item, dict) and item.get("name")
+            }
+        return out
+
+    if suffix == ".csv":
+        reader = csv.DictReader(io.StringIO(text))
+        for row in reader:
+            domain = (row.get("domain") or "").strip()
+            name = (row.get("name") or "").strip()
+            if domain and name:
+                out.setdefault(domain, set()).add(name)
+        return out
+
+    # Plain-text export: '## domain (N names; ...)' sections.
+    current: str | None = None
+    for line in text.splitlines():
+        if line.startswith("## "):
+            header = line[3:].split("(", 1)[0].strip()
+            current = header or None
+            if current:
+                out.setdefault(current, set())
+        elif current and line.strip() and not line.startswith("#"):
+            out[current].add(line.strip())
+    return out
+
+
+def cmd_diff(args: argparse.Namespace, ui: "UI") -> int:
+    """Compare a fresh scan against a snapshot file or the local history."""
+    domains = collect_domains(args)
+    source = get_source(args.source)
+
+    if args.against:
+        baseline = load_snapshot(args.against)
+        ui.info(
+            f"Diffing a fresh {source.name} scan against {args.against}"
+        )
+    else:
+        db = open_history(args, ui, required=False)
+        try:
+            if db is not None:
+                baseline = {d: db.known_names(d) for d in domains}
+            else:
+                baseline = {d: set() for d in domains}
+                ui.warn(
+                    "No history available; every name will count as added."
+                )
+        finally:
+            if db is not None:
+                db.close()
+
+    results, failures = _fetch_domains(domains, source, args, ui)
+    if not results:
+        raise CTError("all lookups failed - no results to show")
+
+    total_added = 0
+    total_gone = 0
+    any_diff = False
+    for domain, entries in results.items():
+        current = {e.name for e in entries}
+        base = baseline.get(domain, set())
+        if args.against is None and domain not in baseline:
+            ui.warn(
+                f"{domain}: not in the baseline; all {len(current)} "
+                "name(s) count as added."
+            )
+        added = current - base
+        gone = base - current
+        total_added += len(added)
+        total_gone += len(gone)
+        if not added and not gone:
+            ui.info(
+                f"{domain}: no differences ({len(current)} name(s) match "
+                "the baseline)."
+            )
+            continue
+        any_diff = True
+        rows = (
+            [["added", name] for name in sorted(added)]
+            + [["gone", name] for name in sorted(gone)]
+        )
+        ui.simple_table(f"Diff: {domain}", ["Change", "Name"], rows)
+
+    ui.summary(
+        "Diff summary",
+        [
+            ("Source", source.name),
+            ("Baseline", args.against or "local history"),
+            ("Domains", str(len(results))),
+            ("Added", str(total_added)),
+            ("Gone (not seen this time)", str(total_gone)),
+        ],
+    )
+    if any_diff and getattr(args, "fail_on_diff", False):
+        return EXIT_NEW_NAMES
+    return 1 if failures else 0
+
+
 def cmd_lookup(args: argparse.Namespace, ui: "UI") -> int:
     """Look up a single certificate by SHA-256 fingerprint (passive)."""
     source = get_source(args.source)
@@ -2086,22 +2371,30 @@ def cmd_lookup(args: argparse.Namespace, ui: "UI") -> int:
         raise CTError(
             f"source {source.name!r} does not support fingerprint lookup"
         )
-    ui.info(f"Looking up SHA-256 {args.sha256} on {source.name} ...")
-    records = source.fetch_by_sha256(
-        args.sha256, timeout=args.timeout, retries=args.retries, ui=ui
-    )
-    if not records:
-        ui.warn(
-            "No certificate found for that fingerprint in the public log."
+    if getattr(args, "id", None) is not None:
+        ui.info(f"Looking up certificate id {args.id} on {source.name} ...")
+        records = source.fetch_by_id(
+            args.id, timeout=args.timeout, retries=args.retries, ui=ui
         )
+        label = f"Certificate id {args.id}"
+        target = ("Cert ID", str(args.id))
+    else:
+        ui.info(f"Looking up SHA-256 {args.sha256} on {source.name} ...")
+        records = source.fetch_by_sha256(
+            args.sha256, timeout=args.timeout, retries=args.retries, ui=ui
+        )
+        label = f"Certificate {args.sha256[:16]}\u2026"
+        target = ("SHA-256", args.sha256)
+    if not records:
+        ui.warn("No certificate found in the public log.")
         return 0
     entries = aggregate_names(records, "")
-    ui.records_table(f"Certificate {args.sha256[:16]}\u2026", entries)
+    ui.records_table(label, entries)
     first = records[0]
     ui.summary(
         "Certificate details",
         [
-            ("SHA-256", args.sha256),
+            target,
             ("Issuer", first.issuer or "-"),
             ("Valid from", first.not_before or "-"),
             ("Valid until", first.not_after or "-"),
@@ -2197,6 +2490,16 @@ def cmd_stats(args: argparse.Namespace, ui: "UI") -> int:
             )
         else:
             ui.note("No new names observed in the last 7 days.")
+        issuers = db.issuer_counts(limit=5)
+        if issuers:
+            ui.simple_table(
+                "Top issuers",
+                ["Issuer", "Names"],
+                [
+                    [issuer_label(str(row["issuer"])), str(row["n"])]
+                    for row in issuers
+                ],
+            )
         return 0
     finally:
         db.close()
@@ -2278,6 +2581,10 @@ def cmd_watch(args: argparse.Namespace, ui: "UI") -> int:
                             "name(s):"
                         )
                         ui.records_table(domain, fresh, new=True)
+                        try:
+                            _log_new_names(args, domain, fresh)
+                        except CTError as exc:
+                            ui.error(str(exc))
                     else:
                         ui.info(
                             f"{domain}: no new names "
@@ -2437,6 +2744,8 @@ def run(args: argparse.Namespace, ui: "UI") -> int:
         return cmd_history(args, ui)
     if command == "export":
         return cmd_export(args, ui)
+    if command == "diff":
+        return cmd_diff(args, ui)
     if command == "sources":
         return cmd_sources(args, ui)
     if command == "lookup":
