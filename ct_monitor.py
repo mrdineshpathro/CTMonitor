@@ -11,9 +11,11 @@ that a domain is currently live or controlled by the user.
 
 Design notes
 ------------
-* Default source: crt.sh (public JSON API). Sources are pluggable via the
-  ``SOURCES`` registry - add another documented public CT source by
-  subclassing ``CTSource`` and registering it.
+* Default source: crt.sh (public JSON API). Also registered: Cert Spotter
+  (``--source certspotter``, unexpired issuances, keyless ~10 req/hour) and
+  ``--source auto`` (try crt.sh, fall back to Cert Spotter on failure).
+  Add another documented public CT source by subclassing ``CTSource`` and
+  registering it in ``SOURCES``.
 * Rate limits and terms of public sources are respected: sequential
   requests only, a pause between query patterns, exponential backoff with
   jitter on transient errors, and a minimum watch interval.
@@ -33,6 +35,7 @@ from __future__ import annotations
 
 import argparse
 import csv
+import html
 import io
 import json
 import os
@@ -63,7 +66,7 @@ try:  # Rich is optional; everything works without it.
 except ImportError:  # pragma: no cover - exercised only without Rich
     RICH_AVAILABLE = False
 
-__version__ = "2.2.0"
+__version__ = "2.3.0"
 
 # ---------------------------------------------------------------------------
 # Constants
@@ -87,7 +90,7 @@ DEFAULT_INTERVAL = 300
 MIN_INTERVAL = 60  # seconds - be polite to public CT services
 QUERY_PAUSE_SECONDS = 1.0  # pause between query patterns / domains
 RETRYABLE_HTTP_CODES = {408, 425, 429, 500, 502, 503, 504}
-OUTPUT_FORMATS = ("txt", "json", "csv")
+OUTPUT_FORMATS = ("txt", "json", "csv", "html")
 COMMANDS = ("scan", "watch", "history", "export", "diff", "sources",
             "lookup", "expiry", "stats")
 
@@ -672,8 +675,164 @@ class CrtShSource(CTSource):
         return self._records_unfiltered(rows, utc_now_iso())
 
 
+class CertSpotterSource(CTSource):
+    """SSLMate Cert Spotter CT search API (https://api.certspotter.com).
+
+    One request per page covers the domain and its subdomains
+    (include_subdomains=true, match_wildcards=true). Only *unexpired*
+    issuances are returned, and the keyless tier allows roughly 10
+    requests per hour - this source is intended as a secondary/fallback
+    source (see ``--source auto``), not a crt.sh replacement. Pagination
+    follows the ``after`` cursor up to ``MAX_PAGES`` pages; if a later
+    page fails (e.g. rate limited) the names collected so far are kept.
+    """
+
+    name = "certspotter"
+    endpoint = "https://api.certspotter.com/v1/issuances"
+    description = "SSLMate Cert Spotter - unexpired only, ~10 req/hour keyless"
+    PAGE_SIZE = 100
+    MAX_PAGES = 5
+
+    def build_url(self, domain: str, after: str | None = None) -> str:
+        params = [
+            ("domain", domain),
+            ("include_subdomains", "true"),
+            ("match_wildcards", "true"),
+            ("expand", "dns_names"),
+            ("expand", "issuer"),
+        ]
+        if after:
+            params.append(("after", after))
+        return f"{self.endpoint}?{urllib.parse.urlencode(params)}"
+
+    @staticmethod
+    def _issuer_of(row: dict) -> str | None:
+        issuer = row.get("issuer")
+        if isinstance(issuer, dict):
+            value = issuer.get("name") or issuer.get("friendly_name")
+            if isinstance(value, str) and value.strip():
+                return value.strip()
+            return None
+        if isinstance(issuer, str) and issuer.strip():
+            return issuer.strip()
+        return None
+
+    def _records_from_row(
+        self, row: dict, domain: str, observed_at: str
+    ) -> list[CertRecord]:
+        names = row.get("dns_names")
+        if not isinstance(names, list):
+            return []
+        issuer = self._issuer_of(row)
+        not_before = row.get("not_before")
+        not_after = row.get("not_after")
+        not_before = not_before if isinstance(not_before, str) else None
+        not_after = not_after if isinstance(not_after, str) else None
+        raw_id = row.get("id")
+        cert_id = str(raw_id) if raw_id is not None else None
+        out: list[CertRecord] = []
+        for piece in names:
+            if not isinstance(piece, str):
+                continue
+            parsed = normalize_name(piece)
+            if parsed is None:
+                continue
+            base, wildcard = parsed
+            if not matches_domain(base, domain):
+                continue  # shared cert - not this domain
+            out.append(
+                CertRecord(
+                    name=display_name(base, wildcard),
+                    base=base,
+                    wildcard=wildcard,
+                    source=self.name,
+                    observed_at=observed_at,
+                    issuer=issuer,
+                    not_before=not_before,
+                    not_after=not_after,
+                    cert_id=cert_id,
+                    sha256=None,
+                )
+            )
+        return out
+
+    def fetch(
+        self, domain: str, *, timeout: float, retries: int, ui: "UI"
+    ) -> list[CertRecord]:
+        records: list[CertRecord] = []
+        seen: set[tuple[str, str]] = set()
+        cursor: str | None = None
+        page = 0
+        while page < self.MAX_PAGES:
+            page += 1
+            ui.note(f"  certspotter query: {domain} (page {page})")
+            try:
+                rows = fetch_json(
+                    self.build_url(domain, cursor), timeout, retries, ui
+                )
+            except CTError as exc:
+                if records:
+                    ui.warn(
+                        f"Cert Spotter stopped early; keeping "
+                        f"{len(records)} name(s): {exc}"
+                    )
+                    break
+                raise
+            if not rows:
+                break
+            observed_at = utc_now_iso()
+            for row in rows:
+                if not isinstance(row, dict):
+                    continue
+                for record in self._records_from_row(row, domain, observed_at):
+                    key = (record.name, record.cert_id or "")
+                    if key in seen:
+                        continue  # same issuance returned by both pages
+                    seen.add(key)
+                    records.append(record)
+            last = rows[-1] if isinstance(rows[-1], dict) else None
+            last_id = last.get("id") if last else None
+            if last_id is None or len(rows) < self.PAGE_SIZE:
+                break
+            cursor = str(last_id)
+            time.sleep(QUERY_PAUSE_SECONDS)
+        if page >= self.MAX_PAGES:
+            ui.note("  certspotter page cap reached; more issuances may exist")
+        return records
+
+
+class AutoSource(CTSource):
+    """Try each real source in order until one succeeds (``--source auto``)."""
+
+    name = "auto"
+    endpoint = "(crt.sh, then certspotter)"
+    description = "crt.sh with automatic fallback to Cert Spotter on failure"
+
+    def __init__(self) -> None:
+        self.primary = CrtShSource()
+        self.fallback = CertSpotterSource()
+        self.sources: tuple[CTSource, ...] = (self.primary, self.fallback)
+
+    def fetch(
+        self, domain: str, *, timeout: float, retries: int, ui: "UI"
+    ) -> list[CertRecord]:
+        errors: list[str] = []
+        for source in self.sources:
+            try:
+                ui.note(f"  trying {source.name} ...")
+                return source.fetch(
+                    domain, timeout=timeout, retries=retries, ui=ui
+                )
+            except CTError as exc:
+                errors.append(f"{source.name}: {exc}")
+                ui.warn(f"{source.name} failed for {domain}: {exc}")
+        raise CTError("all CT sources failed - " + "; ".join(errors))
+
+
 SOURCES: dict[str, type[CTSource]] = {
     CrtShSource.name: CrtShSource,
+    CertSpotterSource.name: CertSpotterSource,
+    AutoSource.name: AutoSource,
 }
 
 
@@ -966,6 +1125,39 @@ class HistoryDB:
         ).fetchall()
         return [dict(row) for row in rows]
 
+    def prune(self, cutoff: str, *, dry_run: bool = False) -> tuple[int, int]:
+        """Delete observations not seen since *cutoff* (ISO timestamp).
+
+        Returns (observations_removed, domains_removed); with dry_run=True
+        nothing is deleted, only the counts are computed.
+        """
+        obs = int(
+            self.conn.execute(
+                "SELECT COUNT(*) FROM observations WHERE last_seen < ?",
+                (cutoff,),
+            ).fetchone()[0]
+        )
+        doms = int(
+            self.conn.execute(
+                "SELECT COUNT(*) FROM domains d WHERE EXISTS ("
+                " SELECT 1 FROM observations o WHERE o.domain_id = d.id"
+                " AND o.last_seen < ?) AND NOT EXISTS ("
+                " SELECT 1 FROM observations o2 WHERE o2.domain_id = d.id"
+                " AND o2.last_seen >= ?)",
+                (cutoff, cutoff),
+            ).fetchone()[0]
+        )
+        if not dry_run:
+            self.conn.execute(
+                "DELETE FROM observations WHERE last_seen < ?", (cutoff,)
+            )
+            self.conn.execute(
+                "DELETE FROM domains WHERE id NOT IN "
+                "(SELECT domain_id FROM observations)"
+            )
+            self.conn.commit()
+        return obs, doms
+
     def entries_for(self, domain: str, limit: int = 100_000) -> list[NameEntry]:
         """Rows for *domain* as NameEntry objects (for the export command)."""
         out: list[NameEntry] = []
@@ -1092,6 +1284,76 @@ def render_export(
                     ]
                 )
         return buffer.getvalue()
+
+    # html - self-contained report, all values escaped, no external assets
+    if fmt == "html":
+        esc = html.escape
+        headers = (
+            "Name", "Wildcard", "Issuer", "Valid from", "Valid until",
+            "Certs", "ID", "Source", "Observed",
+        )
+        parts = [
+            "<!DOCTYPE html>",
+            '<html lang="en">',
+            "<head>",
+            '<meta charset="utf-8">',
+            '<meta name="viewport" '
+            'content="width=device-width, initial-scale=1">',
+            "<title>ct_monitor export</title>",
+            "<style>",
+            "body{font-family:system-ui,sans-serif;margin:2rem;color:#111;}",
+            "h1{font-size:1.4rem;}h2{margin-top:1.6rem;font-size:1.1rem;}",
+            "table{border-collapse:collapse;width:100%;font-size:.9rem;}",
+            "th,td{border:1px solid #ccc;padding:.35rem .6rem;"
+            "text-align:left;}",
+            "th{background:#f4f6f8;}",
+            ".meta{color:#555;font-size:.85rem;}",
+            "</style>",
+            "</head>",
+            "<body>",
+            "<h1>ct_monitor export</h1>",
+            f'<p class="meta">Generated: {esc(generated)} &middot; '
+            f"Tool: ct-monitor/{__version__}</p>",
+            f'<p class="meta">{esc(DISCLAIMER)}</p>',
+        ]
+        for domain, entries in results.items():
+            sources = sorted({e.source for e in entries}) or [DEFAULT_SOURCE]
+            parts.append(
+                f"<h2>{esc(domain)} ({len(entries)} names; "
+                f"source: {esc(', '.join(sources))})</h2>"
+            )
+            parts.append("<table><thead><tr>")
+            parts.extend(f"<th>{esc(h)}</th>" for h in headers)
+            parts.append("</tr></thead><tbody>")
+            for e in entries:
+                ident = e.cert_id or (
+                    e.sha256[:12] + "..." if e.sha256 else "-"
+                )
+                cells = (
+                    e.name,
+                    "yes" if e.wildcard else "-",
+                    e.issuer or "-",
+                    date_part(e.not_before),
+                    date_part(e.not_after),
+                    str(e.certs),
+                    ident,
+                    e.source,
+                    format_observed(e.observed_at),
+                )
+                parts.append(
+                    "<tr>"
+                    + "".join(f"<td>{esc(str(c))}</td>" for c in cells)
+                    + "</tr>"
+                )
+            parts.append("</tbody></table>")
+        parts.append("<hr>")
+        parts.append(
+            '<p class="meta">'
+            + "<br>".join(esc(link) for link in LINKS)
+            + "</p>"
+        )
+        parts.append("</body></html>")
+        return "\n".join(parts) + "\n"
 
     # txt
     lines: list[str] = [
@@ -1658,6 +1920,18 @@ def retries_arg(raw: str) -> int:
     return value
 
 
+def max_cycles_arg(raw: str) -> int:
+    try:
+        value = int(raw)
+    except ValueError:
+        raise argparse.ArgumentTypeError(
+            f"max-cycles must be an integer, got {raw!r}"
+        ) from None
+    if value < 1:
+        raise argparse.ArgumentTypeError("max-cycles must be >= 1")
+    return value
+
+
 def grep_arg(raw: str) -> str:
     """Validate a --grep regular expression at parse time."""
     try:
@@ -1743,8 +2017,8 @@ def build_parser() -> argparse.ArgumentParser:
         "--source",
         choices=sorted(SOURCES),
         default=DEFAULT_SOURCE,
-        help=f"public CT source to query (default: {DEFAULT_SOURCE}; "
-             "see the 'sources' command)",
+        help=f"public CT source to query: crt.sh, certspotter, or auto "
+             f"(default: {DEFAULT_SOURCE}; see the 'sources' command)",
     )
     common.add_argument(
         "--timeout",
@@ -1813,10 +2087,16 @@ def build_parser() -> argparse.ArgumentParser:
             "  python3 ct_monitor.py scan example.com --valid-only\n"
             "  python3 ct_monitor.py watch example.com --once --log new.jsonl\n"
             "  python3 ct_monitor.py lookup --id 123456\n"
+            "  python3 ct_monitor.py scan example.com --source auto\n"
+            "  python3 ct_monitor.py scan example.com --exclude '^test\\.'\n"
+            "  python3 ct_monitor.py watch example.com --max-cycles 3 "
+            "--fail-on-new\n"
+            "  python3 ct_monitor.py history --prune 90d --dry-run\n"
+            "  python3 ct_monitor.py scan example.com -o report.html\n"
             "\n"
             "exit codes: 0 ok, 1 error, 2 usage, 10 new names/differences "
-            "found (watch --once --fail-on-new, diff --fail-on-diff), "
-            "130 interrupted\n"
+            "found (watch --once/--max-cycles --fail-on-new, "
+            "diff --fail-on-diff), 130 interrupted\n"
             "\n"
             f"{DISCLAIMER}\n"
             "\n"
@@ -1869,6 +2149,11 @@ def build_parser() -> argparse.ArgumentParser:
              "(case-insensitive)",
     )
     p_scan.add_argument(
+        "--exclude", type=grep_arg, default=None, metavar="REGEX",
+        help="hide names matching this regular expression "
+             "(case-insensitive)",
+    )
+    p_scan.add_argument(
         "--valid-only", action="store_true",
         help="only names on certificates inside their validity window "
              "(records with unknown dates are kept)",
@@ -1911,6 +2196,11 @@ def build_parser() -> argparse.ArgumentParser:
              "(case-insensitive)",
     )
     p_watch.add_argument(
+        "--exclude", type=grep_arg, default=None, metavar="REGEX",
+        help="hide names matching this regular expression "
+             "(case-insensitive)",
+    )
+    p_watch.add_argument(
         "--once", action="store_true",
         help="check exactly once and exit instead of looping "
              "(baseline if history is empty, otherwise report new names)",
@@ -1929,6 +2219,12 @@ def build_parser() -> argparse.ArgumentParser:
         "--log", metavar="FILE", default=None,
         help="append newly discovered names to FILE as JSON lines "
              "(local audit log)",
+    )
+    p_watch.add_argument(
+        "--max-cycles", type=max_cycles_arg, default=0, metavar="N",
+        help="stop after N polling cycles (the baseline counts as one); "
+             "pairs with --fail-on-new for bounded CI runs "
+             "(default: run until interrupted)",
     )
 
     p_history = sub.add_parser(
@@ -1950,6 +2246,15 @@ def build_parser() -> argparse.ArgumentParser:
         "--since", type=period_arg, default=None, metavar="PERIOD",
         help="only names first seen within this period "
              "(e.g. 7d, 24h, 30m, 2w; bare number = days)",
+    )
+    p_history.add_argument(
+        "--prune", type=period_arg, default=None, metavar="PERIOD",
+        help="delete observations not seen within this period "
+             "(e.g. 90d) before displaying",
+    )
+    p_history.add_argument(
+        "--dry-run", action="store_true",
+        help="with --prune: report what would be deleted without deleting",
     )
 
     p_export = sub.add_parser(
@@ -2095,6 +2400,10 @@ def _fetch_domains(
         if grep:
             rx = re.compile(grep, re.IGNORECASE)
             entries = [e for e in entries if rx.search(e.name)]
+        exclude = getattr(args, "exclude", None)
+        if exclude:
+            rx = re.compile(exclude, re.IGNORECASE)
+            entries = [e for e in entries if not rx.search(e.name)]
         results[domain] = entries
     return results, failures
 
@@ -2105,13 +2414,23 @@ def _print_results(
     *,
     new: bool = False,
     grep: str | None = None,
+    exclude: str | None = None,
 ) -> None:
     for domain, entries in results.items():
         if not entries:
-            if grep:
+            if grep and exclude:
+                ui.info(
+                    f"{domain}: no names left after --grep/--exclude filters"
+                )
+            elif grep:
                 ui.info(
                     f"{domain}: no certificate names matched --grep "
                     f"{grep!r}"
+                )
+            elif exclude:
+                ui.info(
+                    f"{domain}: every certificate name was excluded by "
+                    f"--exclude {exclude!r}"
                 )
             else:
                 ui.warn(
@@ -2120,6 +2439,14 @@ def _print_results(
                 )
             continue
         ui.records_table(domain, entries, new=new)
+
+
+def _sources_label(
+    results: dict[str, list[NameEntry]], fallback: str
+) -> str:
+    """Actual sources that produced the records (auto may fall back)."""
+    served = sorted({e.source for entries in results.values() for e in entries})
+    return ", ".join(served) if served else fallback
 
 
 def _summary_lines(
@@ -2156,8 +2483,16 @@ def cmd_scan(args: argparse.Namespace, ui: "UI") -> int:
     if not results:
         raise CTError("all lookups failed - no results to show")
 
-    _print_results(results, ui, grep=getattr(args, "grep", None))
-    ui.summary("Scan summary", _summary_lines(results, source.name))
+    _print_results(
+        results,
+        ui,
+        grep=getattr(args, "grep", None),
+        exclude=getattr(args, "exclude", None),
+    )
+    ui.summary(
+        "Scan summary",
+        _summary_lines(results, _sources_label(results, source.name)),
+    )
 
     db = open_history(args, ui, required=False)
     if db is not None:
@@ -2280,6 +2615,12 @@ def load_snapshot(path_str: str) -> dict[str, set[str]]:
                 out.setdefault(domain, set()).add(name)
         return out
 
+    if suffix in {".html", ".htm"}:
+        raise CTError(
+            "HTML exports cannot be used as a diff baseline; "
+            "re-export as json, csv, or txt"
+        )
+
     # Plain-text export: '## domain (N names; ...)' sections.
     current: str | None = None
     for line in text.splitlines():
@@ -2352,7 +2693,7 @@ def cmd_diff(args: argparse.Namespace, ui: "UI") -> int:
     ui.summary(
         "Diff summary",
         [
-            ("Source", source.name),
+            ("Source", _sources_label(results, source.name)),
             ("Baseline", args.against or "local history"),
             ("Domains", str(len(results))),
             ("Added", str(total_added)),
@@ -2367,6 +2708,8 @@ def cmd_diff(args: argparse.Namespace, ui: "UI") -> int:
 def cmd_lookup(args: argparse.Namespace, ui: "UI") -> int:
     """Look up a single certificate by SHA-256 fingerprint (passive)."""
     source = get_source(args.source)
+    if isinstance(source, AutoSource):
+        source = source.primary
     if not isinstance(source, CrtShSource):
         raise CTError(
             f"source {source.name!r} does not support fingerprint lookup"
@@ -2506,10 +2849,13 @@ def cmd_stats(args: argparse.Namespace, ui: "UI") -> int:
 
 
 def cmd_watch(args: argparse.Namespace, ui: "UI") -> int:
-    if getattr(args, "fail_on_new", False) and not getattr(args, "once", False):
-        raise CTError("--fail-on-new requires --once")
+    if getattr(args, "fail_on_new", False) and not (
+        getattr(args, "once", False) or getattr(args, "max_cycles", 0)
+    ):
+        raise CTError("--fail-on-new requires --once or --max-cycles")
     if getattr(args, "once", False):
         return cmd_watch_once(args, ui)
+    max_cycles = int(getattr(args, "max_cycles", 0) or 0)
     domains = collect_domains(args)
     source = get_source(args.source)
     fmt = resolve_format(args)
@@ -2528,13 +2874,17 @@ def cmd_watch(args: argparse.Namespace, ui: "UI") -> int:
 
     cumulative: dict[str, dict[str, NameEntry]] = {d: {} for d in domains}
     first = True
+    limit = f", max {max_cycles} cycle(s)" if max_cycles else ""
     ui.info(
         f"Watch mode: {source.name}, interval {args.interval}s, "
-        f"{len(domains)} domain(s). Press Ctrl+C to stop."
+        f"{len(domains)} domain(s){limit}. Press Ctrl+C to stop."
     )
 
+    cycle = 0
+    any_new_seen = False
     try:
         while True:
+            cycle += 1
             started = time.monotonic()
             try:
                 results, failures = _fetch_domains(domains, source, args, ui)
@@ -2614,6 +2964,10 @@ def cmd_watch(args: argparse.Namespace, ui: "UI") -> int:
                     except CTError as exc:
                         ui.error(str(exc))
 
+            any_new_seen = any_new_seen or any_new_this_cycle
+            if max_cycles and cycle >= max_cycles:
+                ui.success(f"Reached --max-cycles ({cycle} cycle(s)); stopping.")
+                break
             elapsed = time.monotonic() - started
             sleep_for = max(5.0, args.interval - elapsed)
             ui.info(f"Next check in {int(sleep_for)}s ...")
@@ -2626,11 +2980,37 @@ def cmd_watch(args: argparse.Namespace, ui: "UI") -> int:
             db.close()
         return 0
 
+    for domain in domains:
+        ui.info(f"{domain}: {len(known[domain])} unique name(s) tracked.")
+    if db is not None:
+        db.close()
+    if any_new_seen and getattr(args, "fail_on_new", False):
+        return EXIT_NEW_NAMES
+    return 0
+
 
 def cmd_history(args: argparse.Namespace, ui: "UI") -> int:
+    if getattr(args, "dry_run", False) and not getattr(args, "prune", None):
+        raise CTError("--dry-run requires --prune")
     db = open_history(args, ui, required=True)
     assert db is not None
     try:
+        if getattr(args, "prune", None):
+            cutoff = str(args.prune)
+            obs, doms = db.prune(
+                cutoff, dry_run=bool(getattr(args, "dry_run", False))
+            )
+            if getattr(args, "dry_run", False):
+                ui.info(
+                    f"Dry run: would prune {obs} observation(s) across "
+                    f"{doms} domain(s) not seen since {cutoff}."
+                )
+            else:
+                ui.success(
+                    f"Pruned {obs} observation(s) across {doms} domain(s) "
+                    f"not seen since {cutoff}."
+                )
+            return 0
         if not args.domains:
             overview = db.domains_overview()
             if not overview:

@@ -1626,3 +1626,586 @@ class StatsIssuerTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
+
+
+# ---------------------------------------------------------------------------
+# v2.3: Cert Spotter source + --source auto
+# ---------------------------------------------------------------------------
+
+CERTSPOTTER_ROWS = [
+    {
+        "id": 501,
+        "dns_names": ["example.com", "*.example.com", "app.example.com"],
+        "not_before": "2026-01-01T00:00:00+00:00",
+        "not_after": "2026-04-01T00:00:00+00:00",
+        "issuer": {"name": "C=US, O=Let's Encrypt, CN=R11"},
+    },
+    {
+        "id": 502,
+        "dns_names": ["api.example.com", "notexample.com"],
+        "not_before": "2026-02-01T00:00:00+00:00",
+        "not_after": "2026-05-01T00:00:00+00:00",
+        "issuer": "C=US, O=Google Trust Services, CN=WE2",
+    },
+    {  # no dns_names / issuer at all - must be skipped gracefully
+        "id": 503,
+        "dns_names": [],
+    },
+]
+
+
+def fake_certspotter_http(url: str, timeout: float) -> bytes:
+    if "certspotter" in url:
+        return json.dumps(CERTSPOTTER_ROWS).encode()
+    query = urllib.parse.parse_qs(urllib.parse.urlparse(url).query)["q"][0]
+    return json.dumps(rows_for_query(query)).encode()
+
+
+def fake_crtsh_down(url: str, timeout: float) -> bytes:
+    if "certspotter" in url:
+        return json.dumps(CERTSPOTTER_ROWS).encode()
+    raise urllib.error.URLError("crt.sh is down")
+
+
+class CertSpotterSourceTests(unittest.TestCase):
+    def test_build_url(self) -> None:
+        url = m.CertSpotterSource().build_url("example.com")
+        self.assertIn("api.certspotter.com/v1/issuances", url)
+        self.assertIn("domain=example.com", url)
+        self.assertIn("include_subdomains=true", url)
+        self.assertIn("expand=dns_names", url)
+        url2 = m.CertSpotterSource().build_url("example.com", after="42")
+        self.assertIn("after=42", url2)
+
+    def test_fetch_parses_and_filters(self) -> None:
+        ui, _, _ = plain_ui()
+        with mock.patch.object(m, "http_get", fake_certspotter_http):
+            records = m.CertSpotterSource().fetch(
+                "example.com", timeout=5.0, retries=0, ui=ui
+            )
+        names = {r.name for r in records}
+        self.assertIn("example.com", names)
+        self.assertIn("*.example.com", names)
+        self.assertIn("api.example.com", names)
+        self.assertNotIn("notexample.com", names)  # lookalike filtered
+        for record in records:
+            self.assertEqual(record.source, "certspotter")
+            self.assertTrue(record.observed_at)
+        # issuer from dict form and str form
+        issuers = {r.issuer for r in records if r.issuer}
+        self.assertTrue(any("Let's Encrypt" in i for i in issuers))
+        self.assertTrue(any("Google Trust" in i for i in issuers))
+        # single page (3 rows < PAGE_SIZE) stops without a cursor request
+        ids = {r.cert_id for r in records}
+        self.assertEqual(ids, {"501", "502"})
+
+    def test_fetch_paginates_with_cursor(self) -> None:
+        ui, _, _ = plain_ui()
+        page1 = [
+            {
+                "id": i,
+                "dns_names": [f"n{i}.example.com"],
+                "not_before": "2026-01-01T00:00:00+00:00",
+                "not_after": "2026-04-01T00:00:00+00:00",
+            }
+            for i in range(m.CertSpotterSource.PAGE_SIZE)
+        ]
+        page2 = [
+            {
+                "id": 999,
+                "dns_names": ["last.example.com"],
+                "not_before": "2026-01-01T00:00:00+00:00",
+                "not_after": "2026-04-01T00:00:00+00:00",
+            }
+        ]
+        calls: list[str] = []
+
+        def fake_http(url: str, timeout: float) -> bytes:
+            calls.append(url)
+            if "after=" in url:
+                return json.dumps(page2).encode()
+            return json.dumps(page1).encode()
+
+        with mock.patch.object(m, "http_get", fake_http), \
+                mock.patch.object(m.time, "sleep"):
+            records = m.CertSpotterSource().fetch(
+                "example.com", timeout=5.0, retries=0, ui=ui
+            )
+        self.assertEqual(len(records), m.CertSpotterSource.PAGE_SIZE + 1)
+        self.assertEqual(len(calls), 2)
+        self.assertIn("after=", calls[1])
+
+    def test_rate_limit_mid_pagination_keeps_partial(self) -> None:
+        ui, out, _ = plain_ui()
+        page1 = [
+            {
+                "id": i,
+                "dns_names": [f"n{i}.example.com"],
+                "not_before": "2026-01-01T00:00:00+00:00",
+                "not_after": "2026-04-01T00:00:00+00:00",
+            }
+            for i in range(m.CertSpotterSource.PAGE_SIZE)
+        ]
+
+        def fake_http(url: str, timeout: float) -> bytes:
+            if "after=" in url:
+                raise http_error(429, b"slow down")
+            return json.dumps(page1).encode()
+
+        with mock.patch.object(m, "http_get", fake_http):
+            records = m.CertSpotterSource().fetch(
+                "example.com", timeout=5.0, retries=0, ui=ui
+            )
+        self.assertEqual(len(records), m.CertSpotterSource.PAGE_SIZE)
+        self.assertIn("stopped early", out.getvalue())
+
+    def test_first_page_failure_raises(self) -> None:
+        ui, _, _ = plain_ui()
+        with mock.patch.object(
+            m, "http_get", side_effect=urllib.error.URLError("nope")
+        ):
+            with self.assertRaises(m.CTError):
+                m.CertSpotterSource().fetch(
+                    "example.com", timeout=5.0, retries=0, ui=ui
+                )
+
+
+class AutoSourceTests(unittest.TestCase):
+    def test_registry_lists_all_sources(self) -> None:
+        self.assertEqual(m.get_source("crt.sh").name, "crt.sh")
+        self.assertEqual(m.get_source("certspotter").name, "certspotter")
+        self.assertIsInstance(m.get_source("auto"), m.AutoSource)
+        with self.assertRaises(m.CTError):
+            m.get_source("nope")
+
+    def test_sources_command_lists_three(self) -> None:
+        ui, out, _ = plain_ui()
+        args = parse(["sources", "--no-color"])
+        rc = m.run(args, ui)
+        self.assertEqual(rc, 0)
+        text = out.getvalue()
+        self.assertIn("crt.sh", text)
+        self.assertIn("certspotter", text)
+        self.assertIn("auto", text)
+        self.assertIn("(default)", text)
+
+    def test_auto_uses_crtsh_when_healthy(self) -> None:
+        ui, out, _ = plain_ui()
+        with mock.patch.object(m, "http_get", fake_http_static), \
+                mock.patch.object(m.time, "sleep"):
+            records = m.get_source("auto").fetch(
+                "example.com", timeout=5.0, retries=0, ui=ui
+            )
+        self.assertTrue(records)
+        self.assertEqual(records[0].source, "crt.sh")
+        self.assertIn("trying crt.sh", out.getvalue())
+        self.assertNotIn("failed for example.com", out.getvalue())
+
+    def test_auto_falls_back_to_certspotter(self) -> None:
+        ui, out, _ = plain_ui()
+        with mock.patch.object(m, "http_get", fake_crtsh_down), \
+                mock.patch.object(m.time, "sleep"):
+            records = m.get_source("auto").fetch(
+                "example.com", timeout=5.0, retries=0, ui=ui
+            )
+        self.assertTrue(records)
+        self.assertEqual(records[0].source, "certspotter")
+        self.assertIn("failed for example.com", out.getvalue())
+        self.assertIn("trying certspotter", out.getvalue())
+
+    def test_auto_scan_reports_real_source(self) -> None:
+        ui, out, _ = plain_ui()
+        args = parse(
+            ["scan", "example.com", "--source", "auto", "--no-color",
+             "--retries", "0", "--no-history"]
+        )
+        with mock.patch.object(m, "http_get", fake_crtsh_down), \
+                mock.patch.object(m.time, "sleep"):
+            rc = m.run(args, ui)
+        self.assertEqual(rc, 0, out.getvalue())
+        text = out.getvalue()
+        self.assertIn("Source: certspotter", text)   # table footer
+        self.assertIn("certspotter", text)           # summary shows real source
+
+    def test_auto_lookup_uses_crtsh(self) -> None:
+        ui, out, _ = plain_ui()
+        args = parse(
+            ["lookup", "--sha256", "aa" * 32, "--source", "auto",
+             "--no-color", "--retries", "0"]
+        )
+        with mock.patch.object(
+            m, "http_get", return_value=json.dumps(LOOKUP_ROWS).encode()
+        ) as http:
+            rc = m.run(args, ui)
+        self.assertEqual(rc, 0, out.getvalue())
+        self.assertIn("app.example.com", out.getvalue())
+        self.assertIn("sha256=", http.call_args[0][0])
+
+    def test_certspotter_lookup_rejected(self) -> None:
+        ui, _, _ = plain_ui()
+        args = parse(
+            ["lookup", "--sha256", "aa" * 32, "--source", "certspotter",
+             "--no-color", "--retries", "0"]
+        )
+        with self.assertRaises(m.CTError) as ctx:
+            m.run(args, ui)
+        self.assertIn("does not support fingerprint lookup", str(ctx.exception))
+
+    def test_scan_source_choice_validation(self) -> None:
+        with self.assertRaises(SystemExit):
+            parse(["scan", "example.com", "--source", "bogus"])
+        args = parse(["scan", "example.com", "--source", "certspotter"])
+        self.assertEqual(args.source, "certspotter")
+
+
+# ---------------------------------------------------------------------------
+# v2.3: --exclude
+# ---------------------------------------------------------------------------
+
+
+class ExcludeTests(unittest.TestCase):
+    def test_scan_exclude_filters_names(self) -> None:
+        ui, out, _ = plain_ui()
+        args = parse(
+            ["scan", "example.com", "--exclude", r"^www\.", "--no-color",
+             "--retries", "0", "--no-history"]
+        )
+        with mock.patch.object(m, "http_get", fake_http_static), \
+                mock.patch.object(m.time, "sleep"):
+            rc = m.run(args, ui)
+        self.assertEqual(rc, 0)
+        text = out.getvalue()
+        self.assertNotIn("www.example.com", text)
+        self.assertIn("api.example.com", text)
+        self.assertIn("example.com", text)
+
+    def test_grep_plus_exclude(self) -> None:
+        ui, out, _ = plain_ui()
+        args = parse(
+            ["scan", "example.com", "--grep", r"^(api|www)\.",
+             "--exclude", r"^www\.", "--no-color", "--retries", "0",
+             "--no-history"]
+        )
+        with mock.patch.object(m, "http_get", fake_http_static), \
+                mock.patch.object(m.time, "sleep"):
+            rc = m.run(args, ui)
+        self.assertEqual(rc, 0)
+        text = out.getvalue()
+        self.assertIn("api.example.com", text)      # matches grep
+        self.assertNotIn("www.example.com", text)   # excluded
+        self.assertNotIn("mail.example.com", text)  # fails grep
+
+    def test_exclude_everything_message(self) -> None:
+        ui, out, _ = plain_ui()
+        args = parse(
+            ["scan", "example.com", "--exclude", r".", "--no-color",
+             "--retries", "0", "--no-history"]
+        )
+        with mock.patch.object(m, "http_get", fake_http_static), \
+                mock.patch.object(m.time, "sleep"):
+            rc = m.run(args, ui)
+        self.assertEqual(rc, 0)
+        self.assertIn("every certificate name was excluded", out.getvalue())
+
+    def test_invalid_exclude_rejected_at_parse_time(self) -> None:
+        with self.assertRaises(SystemExit):
+            parse(["scan", "example.com", "--exclude", "["])
+
+
+# ---------------------------------------------------------------------------
+# v2.3: watch --max-cycles
+# ---------------------------------------------------------------------------
+
+
+class MaxCyclesTests(unittest.TestCase):
+    def _run_watch(self, extra: list[str], http) -> tuple[int, str]:
+        ui, out, _ = plain_ui()
+        args = parse(
+            ["watch", "example.com", "--interval", "60", "--retries", "0",
+             "--no-history", "--no-color", *extra]
+        )
+        with mock.patch.object(m, "http_get", http), \
+                mock.patch.object(m.time, "sleep"):
+            rc = m.run(args, ui)
+        return rc, out.getvalue()
+
+    def test_stops_after_max_cycles(self) -> None:
+        calls = {"n": 0}
+
+        def fake_http(url: str, timeout: float) -> bytes:
+            calls["n"] += 1
+            return fake_http_static(url, timeout)
+
+        rc, text = self._run_watch(["--max-cycles", "2"], fake_http)
+        self.assertEqual(rc, 0, text)
+        self.assertIn("Baseline: example.com", text)
+        self.assertIn("Reached --max-cycles (2 cycle(s))", text)
+        self.assertIn("no new names", text)  # second cycle ran
+        # 2 cycles x 2 query patterns
+        self.assertEqual(calls["n"], 4)
+
+    def test_max_cycles_one_is_baseline_only(self) -> None:
+        calls = {"n": 0}
+
+        def fake_http(url: str, timeout: float) -> bytes:
+            calls["n"] += 1
+            return fake_http_static(url, timeout)
+
+        rc, text = self._run_watch(["--max-cycles", "1"], fake_http)
+        self.assertEqual(rc, 0, text)
+        self.assertIn("Baseline: example.com", text)
+        self.assertNotIn("no new names", text)
+        self.assertEqual(calls["n"], 2)
+
+    def test_max_cycles_with_fail_on_new_exits_10(self) -> None:
+        calls = {"n": 0}
+
+        def fake_http(url: str, timeout: float) -> bytes:
+            calls["n"] += 1
+            query = urllib.parse.parse_qs(
+                urllib.parse.urlparse(url).query
+            )["q"][0]
+            cycle = (calls["n"] - 1) // 2
+            if query.startswith("%"):
+                rows = list(SUBS_ROWS)
+                if cycle >= 1:
+                    rows.append(NEW_ROW)
+            else:
+                rows = list(BARE_ROWS)
+            return json.dumps(rows).encode()
+
+        rc, text = self._run_watch(
+            ["--max-cycles", "3", "--fail-on-new"], fake_http
+        )
+        self.assertEqual(rc, m.EXIT_NEW_NAMES, text)
+        self.assertIn("Reached --max-cycles", text)
+        self.assertIn("newly discovered", text)
+
+    def test_max_cycles_no_new_exits_0(self) -> None:
+        rc, text = self._run_watch(
+            ["--max-cycles", "3", "--fail-on-new"], fake_http_static
+        )
+        self.assertEqual(rc, 0, text)
+        self.assertIn("Reached --max-cycles", text)
+
+    def test_fail_on_new_requires_once_or_max_cycles(self) -> None:
+        ui, _, _ = plain_ui()
+        args = parse(
+            ["watch", "example.com", "--fail-on-new", "--retries", "0",
+             "--no-history", "--no-color"]
+        )
+        with self.assertRaises(m.CTError) as ctx:
+            m.run(args, ui)
+        self.assertIn("--fail-on-new requires --once", str(ctx.exception))
+
+    def test_max_cycles_validation(self) -> None:
+        with self.assertRaises(SystemExit):
+            parse(["watch", "example.com", "--max-cycles", "0"])
+        with self.assertRaises(SystemExit):
+            parse(["watch", "example.com", "--max-cycles", "abc"])
+
+
+# ---------------------------------------------------------------------------
+# v2.3: history --prune / --dry-run
+# ---------------------------------------------------------------------------
+
+
+class PruneTests(unittest.TestCase):
+    @staticmethod
+    def _seed(db_path: Path) -> None:
+        with m.HistoryDB(db_path) as db:
+            db.record_entries(
+                "example.com",
+                [
+                    m.NameEntry(
+                        name="old.example.com", base="example.com",
+                        wildcard=False, certs=1, source="crt.sh",
+                        observed_at="2026-12-01T10:00:00+00:00",
+                    ),
+                    m.NameEntry(
+                        name="new.example.com", base="example.com",
+                        wildcard=False, certs=1, source="crt.sh",
+                        observed_at="2026-12-01T10:00:00+00:00",
+                    ),
+                ],
+            )
+            # Age only the first observation.
+            db.conn.execute(
+                "UPDATE observations SET last_seen = ?, first_seen = ? "
+                "WHERE name = 'old.example.com'",
+                ("2020-01-01T00:00:00+00:00", "2020-01-01T00:00:00+00:00"),
+            )
+            db.conn.commit()
+
+    def test_prune_removes_stale_observations(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = Path(tmp) / "hist.db"
+            self._seed(db_path)
+            ui, out, _ = plain_ui()
+            args = parse(
+                ["history", "--prune", "30d", "--db", str(db_path),
+                 "--no-color"]
+            )
+            rc = m.run(args, ui)
+            self.assertEqual(rc, 0, out.getvalue())
+            self.assertIn("Pruned 1 observation(s)", out.getvalue())
+            with m.HistoryDB(db_path) as db:
+                self.assertEqual(
+                    db.known_names("example.com"), {"new.example.com"}
+                )
+                overview = db.domains_overview()
+            self.assertEqual(len(overview), 1)
+
+    def test_dry_run_reports_but_keeps_data(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = Path(tmp) / "hist.db"
+            self._seed(db_path)
+            ui, out, _ = plain_ui()
+            args = parse(
+                ["history", "--prune", "30d", "--dry-run", "--db",
+                 str(db_path), "--no-color"]
+            )
+            rc = m.run(args, ui)
+            self.assertEqual(rc, 0, out.getvalue())
+            self.assertIn("Dry run: would prune 1 observation(s)",
+                         out.getvalue())
+            with m.HistoryDB(db_path) as db:
+                self.assertEqual(
+                    db.known_names("example.com"),
+                    {"old.example.com", "new.example.com"},
+                )
+
+    def test_dry_run_requires_prune(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = Path(tmp) / "hist.db"
+            self._seed(db_path)
+            ui, _, _ = plain_ui()
+            args = parse(
+                ["history", "--dry-run", "--db", str(db_path), "--no-color"]
+            )
+            with self.assertRaises(m.CTError) as ctx:
+                m.run(args, ui)
+            self.assertIn("--dry-run requires --prune", str(ctx.exception))
+
+    def test_prune_nothing_stale(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = Path(tmp) / "hist.db"
+            with m.HistoryDB(db_path) as db:
+                db.record_entries(
+                    "example.com",
+                    [m.NameEntry(
+                        name="app.example.com", base="example.com",
+                        wildcard=False, certs=1, source="crt.sh",
+                        observed_at="2026-12-01T10:00:00+00:00",
+                    )],
+                )
+            ui, out, _ = plain_ui()
+            args = parse(
+                ["history", "--prune", "365d", "--db", str(db_path),
+                 "--no-color"]
+            )
+            rc = m.run(args, ui)
+            self.assertEqual(rc, 0)
+            self.assertIn("Pruned 0 observation(s)", out.getvalue())
+
+    def test_db_prune_counts_domains(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = Path(tmp) / "hist.db"
+            self._seed(db_path)
+            with m.HistoryDB(db_path) as db:
+                db.record_entries(
+                    "stale.org",
+                    [m.NameEntry(
+                        name="a.stale.org", base="stale.org",
+                        wildcard=False, certs=1, source="crt.sh",
+                        observed_at="2026-12-01T10:00:00+00:00",
+                    )],
+                )
+                db.conn.execute(
+                    "UPDATE observations SET last_seen = ? WHERE name = "
+                    "'a.stale.org'",
+                    ("2020-01-01T00:00:00+00:00",),
+                )
+                db.conn.commit()
+                obs, doms = db.prune("2026-01-01T00:00:00+00:00")
+                self.assertEqual(obs, 2)   # old.example.com + a.stale.org
+                self.assertEqual(doms, 1)  # stale.org fully emptied
+                self.assertEqual(
+                    db.known_names("example.com"), {"new.example.com"}
+                )
+                self.assertEqual(db.known_names("stale.org"), set())
+                self.assertNotIn(
+                    "stale.org", [r["domain"] for r in db.domains_overview()]
+                )
+
+
+# ---------------------------------------------------------------------------
+# v2.3: HTML export
+# ---------------------------------------------------------------------------
+
+
+class HtmlExportTests(unittest.TestCase):
+    def _results(self) -> dict[str, list[m.NameEntry]]:
+        return {
+            "example.com": [
+                m.NameEntry(
+                    name="example.com",
+                    base="example.com",
+                    wildcard=False,
+                    certs=2,
+                    source="crt.sh",
+                    observed_at="2026-12-01T10:00:00+00:00",
+                    issuer="C=US, O=Evil <script>alert(1)</script>, CN=x",
+                    not_before="2026-01-01T00:00:00+00:00",
+                    not_after="2026-04-01T00:00:00+00:00",
+                    cert_id="424242",
+                ),
+                m.NameEntry(
+                    name="*.example.com",
+                    base="example.com",
+                    wildcard=True,
+                    certs=1,
+                    source="crt.sh",
+                    observed_at="2026-12-01T10:00:00+00:00",
+                ),
+            ]
+        }
+
+    def test_html_structure_and_escaping(self) -> None:
+        text = m.render_export("html", self._results())
+        self.assertIn("<!DOCTYPE html>", text)
+        self.assertIn("<html lang=\"en\">", text)
+        self.assertIn("example.com", text)
+        self.assertIn("*.example.com", text)
+        self.assertIn(m.DISCLAIMER[:30], text.replace("&#x27;", "'"))
+        # hostile issuer content is escaped, never emitted raw
+        self.assertNotIn("<script>alert(1)</script>", text)
+        self.assertIn("&lt;script&gt;", text)
+        self.assertNotIn("\x1b", text)
+
+    def test_resolve_format_infers_html(self) -> None:
+        args = parse(["scan", "example.com", "-o", "report.html"])
+        self.assertEqual(m.resolve_format(args), "html")
+
+    def test_export_results_writes_html_file(self) -> None:
+        ui, out, _ = plain_ui()
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "report.html"
+            m.export_results(self._results(), "html", str(path), ui)
+            content = path.read_text(encoding="utf-8")
+            self.assertIn("<!DOCTYPE html>", content)
+            self.assertIn("Exported 2 name(s)", out.getvalue())
+
+    def test_load_snapshot_rejects_html(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "snap.html"
+            path.write_text("<!DOCTYPE html><html></html>", encoding="utf-8")
+            with self.assertRaises(m.CTError) as ctx:
+                m.load_snapshot(str(path))
+            self.assertIn("HTML exports cannot be used", str(ctx.exception))
+
+    def test_export_format_choices_include_html(self) -> None:
+        args = parse(["scan", "example.com", "-o", "x.html"])
+        self.assertEqual(m.resolve_format(args), "html")
+        with self.assertRaises(SystemExit):
+            parse(["scan", "example.com", "-f", "pdf"])
