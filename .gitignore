@@ -1,0 +1,7 @@
+__pycache__/
+*.pyc
+_out.*
+_preview.*
+*.db
+*.db-wal
+*.db-shm
