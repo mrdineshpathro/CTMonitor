@@ -48,7 +48,7 @@ import urllib.request
 from abc import ABC, abstractmethod
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import TextIO
 
@@ -63,7 +63,7 @@ try:  # Rich is optional; everything works without it.
 except ImportError:  # pragma: no cover - exercised only without Rich
     RICH_AVAILABLE = False
 
-__version__ = "2.0.0"
+__version__ = "2.1.0"
 
 # ---------------------------------------------------------------------------
 # Constants
@@ -88,7 +88,11 @@ MIN_INTERVAL = 60  # seconds - be polite to public CT services
 QUERY_PAUSE_SECONDS = 1.0  # pause between query patterns / domains
 RETRYABLE_HTTP_CODES = {408, 425, 429, 500, 502, 503, 504}
 OUTPUT_FORMATS = ("txt", "json", "csv")
-COMMANDS = ("scan", "watch", "history", "export", "sources")
+COMMANDS = ("scan", "watch", "history", "export", "sources",
+            "lookup", "expiry", "stats")
+
+# Exit code used by `watch --once --fail-on-new` so scripts/CI can react.
+EXIT_NEW_NAMES = 10
 
 USER_AGENT = (
     f"ct-monitor/{__version__} "
@@ -249,6 +253,8 @@ def validate_output_path(path_str: str) -> Path:
     """Validate an export path: not a directory, parent creatable/writable."""
     if not path_str or not path_str.strip():
         raise CTError("output path must not be empty")
+    if path_str == "-":
+        return Path("-")  # stdout marker - validated by export_results
     path = Path(path_str)
     if path.exists() and path.is_dir():
         raise CTError(f"output path is a directory: {path}")
@@ -530,7 +536,7 @@ class CrtShSource(CTSource):
         return f"{self.endpoint}?{params}"
 
     def _records_from_row(
-        self, row: dict, domain: str, observed_at: str
+        self, row: dict, domain: str | None, observed_at: str
     ) -> list[CertRecord]:
         def clean(value: object) -> str | None:
             if isinstance(value, str) and value.strip():
@@ -557,7 +563,7 @@ class CrtShSource(CTSource):
                 if parsed is None:
                     continue
                 base, wildcard = parsed
-                if not matches_domain(base, domain):
+                if domain is not None and not matches_domain(base, domain):
                     continue  # not the domain and not a genuine subdomain
                 out.append(
                     CertRecord(
@@ -595,6 +601,33 @@ class CrtShSource(CTSource):
                         continue  # same cert returned by both patterns
                     seen.add(key)
                     records.append(record)
+        return records
+
+    def fetch_by_sha256(
+        self, digest: str, *, timeout: float, retries: int, ui: "UI"
+    ) -> list[CertRecord]:
+        """Look up one certificate by its SHA-256 fingerprint (passive).
+
+        Unlike a domain scan, every name on the certificate is returned -
+        a fingerprint identifies a single certificate, so no domain filter
+        is applied.
+        """
+        params = urllib.parse.urlencode({"sha256": digest, "output": "json"})
+        url = f"{self.endpoint}?{params}"
+        ui.note("  query: sha256 fingerprint lookup")
+        rows = fetch_json(url, timeout, retries, ui)
+        observed_at = utc_now_iso()
+        records: list[CertRecord] = []
+        seen: set[tuple[str, str]] = set()
+        for row in rows:
+            if not isinstance(row, dict):
+                continue
+            for record in self._records_from_row(row, None, observed_at):
+                key = (record.name, record.cert_id or record.sha256 or "")
+                if key in seen:
+                    continue
+                seen.add(key)
+                records.append(record)
         return records
 
 
@@ -798,12 +831,88 @@ class HistoryDB:
         ).fetchall()
         return [dict(row) for row in rows]
 
-    def names_for(self, domain: str, limit: int) -> list[dict]:
-        rows = self.conn.execute(
+    def names_for(
+        self, domain: str, limit: int, since: str | None = None
+    ) -> list[dict]:
+        sql = (
             "SELECT o.* FROM observations o "
             "JOIN domains d ON d.id = o.domain_id "
-            "WHERE d.domain = ? ORDER BY o.name LIMIT ?",
-            (domain, max(1, limit)),
+            "WHERE d.domain = ?"
+        )
+        params: list[object] = [domain]
+        if since:
+            sql += " AND o.first_seen >= ?"
+            params.append(since)
+        sql += " ORDER BY o.name LIMIT ?"
+        params.append(max(1, limit))
+        rows = self.conn.execute(sql, params).fetchall()
+        return [dict(row) for row in rows]
+
+    def expiring(
+        self, days: int, domains: Sequence[str] | None = None
+    ) -> list[dict]:
+        """Observations whose not_after is within *days* of now (past =
+        already expired), sorted by urgency. Filtered in Python so mixed
+        timestamp formats are handled safely."""
+        now = datetime.now(timezone.utc)
+        cutoff = now + timedelta(days=days)
+        sql = (
+            "SELECT d.domain, o.name, o.wildcard, o.not_after, o.issuer "
+            "FROM observations o "
+            "JOIN domains d ON d.id = o.domain_id "
+            "WHERE o.not_after IS NOT NULL"
+        )
+        params: list[object] = []
+        if domains:
+            placeholders = ", ".join("?" for _ in domains)
+            sql += f" AND d.domain IN ({placeholders})"
+            params.extend(domains)
+        rows = self.conn.execute(sql, params).fetchall()
+        out: list[dict] = []
+        for row in rows:
+            try:
+                target = datetime.fromisoformat(str(row["not_after"]))
+            except ValueError:
+                continue
+            if target.tzinfo is None:
+                target = target.replace(tzinfo=timezone.utc)
+            if target > cutoff:
+                continue
+            days_left = int((target - now).total_seconds() // 86400)
+            out.append(
+                {
+                    "domain": row["domain"],
+                    "name": row["name"],
+                    "wildcard": bool(row["wildcard"]),
+                    "not_after": row["not_after"],
+                    "issuer": row["issuer"],
+                    "days_left": days_left,
+                }
+            )
+        out.sort(key=lambda item: item["days_left"])
+        return out
+
+    def count_wildcards(self) -> int:
+        row = self.conn.execute(
+            "SELECT COUNT(*) AS n FROM observations WHERE wildcard = 1"
+        ).fetchone()
+        return int(row["n"])
+
+    def count_since(self, since: str) -> int:
+        row = self.conn.execute(
+            "SELECT COUNT(*) AS n FROM observations WHERE first_seen >= ?",
+            (since,),
+        ).fetchone()
+        return int(row["n"])
+
+    def recent_additions(self, since: str, limit: int = 15) -> list[dict]:
+        rows = self.conn.execute(
+            "SELECT d.domain, o.name, o.first_seen "
+            "FROM observations o "
+            "JOIN domains d ON d.id = o.domain_id "
+            "WHERE o.first_seen >= ? "
+            "ORDER BY o.first_seen DESC LIMIT ?",
+            (since, max(1, limit)),
         ).fetchall()
         return [dict(row) for row in rows]
 
@@ -959,10 +1068,22 @@ def export_results(
     path_str: str,
     ui: "UI",
 ) -> None:
-    path = validate_output_path(path_str)
     total = sum(len(entries) for entries in results.values())
+    text = render_export(fmt, results)
+    if path_str == "-":
+        # Pure-data export on stdout (all UI chatter goes to stderr when
+        # -o - is used, so `... -o - --format json | jq` works cleanly).
+        sys.stdout.write(text)
+        if not text.endswith("\n"):
+            sys.stdout.write("\n")
+        ui.success(
+            f"Exported {total} name(s) across {len(results)} domain(s) "
+            f"to stdout (format: {fmt})"
+        )
+        return
+    path = validate_output_path(path_str)
     try:
-        path.write_text(render_export(fmt, results), encoding="utf-8")
+        path.write_text(text, encoding="utf-8")
     except OSError as exc:
         raise CTError(f"could not write output file {path}: {exc}") from exc
     ui.success(
@@ -1144,14 +1265,57 @@ class PlainUI:
                 f"  {self._c('1', key.ljust(label_width))}  {value}"
             )
 
+    def expiry_table(self, rows: Sequence[dict], days: int) -> None:
+        headers = ("Domain", "Name", "Expires", "Days", "Issuer")
+
+        def cells_for(row: dict) -> list[tuple[str, str]]:
+            left = int(row["days_left"])
+            urgency = "31" if left <= 7 else ("33" if left <= 30 else "")
+            return [
+                (str(row["domain"]), ""),
+                (str(row["name"]), "33" if row["wildcard"] else ""),
+                (str(row["not_after"])[:10], ""),
+                (str(left), urgency),
+                (short(issuer_label(row.get("issuer")), 24), ""),
+            ]
+
+        cells_rows = [cells_for(row) for row in rows]
+        widths = [
+            max([len(h)] + [len(row[i][0]) for row in cells_rows])
+            for i, h in enumerate(headers)
+        ]
+        self._print()
+        self._print(self._c("1;36", "  Expiring certificates"))
+        self._print(
+            self._c("36", "  " + "  ".join(
+                h.ljust(w) for h, w in zip(headers, widths)
+            ))
+        )
+        self._print(self._c("2", "  " + "  ".join("-" * w for w in widths)))
+        for row in cells_rows:
+            self._print("  " + "  ".join(
+                (self._c(color, text.ljust(w)) if color else text.ljust(w))
+                for (text, color), w in zip(row, widths)
+            ).rstrip())
+        self._print(
+            self._c(
+                "2",
+                f"  Window: next {days} day(s)  |  red <= 7 days, "
+                "amber <= 30 days, negative = already expired",
+            )
+        )
+
 
 class RichUI:
     """Rich-based UI: panels, tables, tasteful dark-terminal colors."""
 
-    def __init__(self, no_color: bool = False) -> None:
+    def __init__(self, no_color: bool = False, to_stderr: bool = False) -> None:
         self.no_color = no_color
+        # With `-o -` the normal output stream moves to stderr so stdout
+        # carries only the exported data.
+        stream = sys.stderr if to_stderr else None
         self.console = Console(
-            no_color=no_color, highlight=False, soft_wrap=False
+            no_color=no_color, highlight=False, soft_wrap=False, file=stream
         )
         self.err_console = Console(
             no_color=no_color, highlight=False, soft_wrap=False, stderr=True
@@ -1224,11 +1388,15 @@ class RichUI:
             border_style="grey42",
             show_lines=False,
         )
+        # Names may fold on very narrow terminals (accepted); the date
+        # columns are pinned with no_wrap so validity digits never break.
         table.add_column("Name", overflow="fold")
-        table.add_column("W", justify="center")
-        table.add_column("Issuer", max_width=24, overflow="ellipsis")
-        table.add_column("Valid from")
-        table.add_column("Valid until")
+        table.add_column("W", justify="center", no_wrap=True)
+        table.add_column(
+            "Issuer", no_wrap=True, max_width=16, overflow="ellipsis"
+        )
+        table.add_column("Valid from", no_wrap=True)
+        table.add_column("Valid until", no_wrap=True)
         table.add_column("Certs", justify="right")
         table.add_column("ID")
 
@@ -1298,18 +1466,68 @@ class RichUI:
             )
         )
 
+    def expiry_table(self, rows: Sequence[dict], days: int) -> None:
+        table = Table(
+            title="Expiring certificates",
+            title_style="bold cyan",
+            box=rich_box.SIMPLE_HEAVY,
+            header_style="bold cyan",
+            border_style="grey42",
+        )
+        table.add_column("Domain")
+        table.add_column("Name")
+        table.add_column("Expires", no_wrap=True)
+        table.add_column("Days", justify="right", no_wrap=True)
+        table.add_column(
+            "Issuer", no_wrap=True, max_width=16, overflow="ellipsis"
+        )
+        for row in rows:
+            left = int(row["days_left"])
+            urgency = "bold red" if left <= 7 else (
+                "bold yellow" if left <= 30 else ""
+            )
+            table.add_row(
+                str(row["domain"]),
+                Text(
+                    str(row["name"]),
+                    style="bold yellow" if row["wildcard"] else "",
+                ),
+                str(row["not_after"])[:10],
+                Text(str(left), style=urgency),
+                issuer_label(row.get("issuer")),
+            )
+        table.caption = (
+            f"Window: next {days} day(s)  |  red <= 7 days, "
+            "amber <= 30 days, negative = already expired"
+        )
+        table.caption_style = "dim"
+        self.console.print(table)
 
-def make_ui(no_color_flag: bool) -> PlainUI | RichUI:
+
+def make_ui(no_color_flag: bool, to_stderr: bool = False) -> PlainUI | RichUI:
     """Choose Rich when available; disable colors on request/env/redirect."""
     disabled = no_color_flag or ("NO_COLOR" in os.environ)
     if RICH_AVAILABLE:
-        return RichUI(no_color=disabled)
+        return RichUI(no_color=disabled, to_stderr=to_stderr)
     term_ok = (
         sys.stdout.isatty()
         and os.environ.get("TERM", "") != "dumb"
         and not disabled
     )
-    return PlainUI(enabled=term_ok)
+    return PlainUI(enabled=term_ok, out=sys.stderr if to_stderr else None)
+
+
+def stdout_export_requested(argv: Sequence[str]) -> bool:
+    """True when the CLI asks to export to stdout via `-o -`."""
+    items = list(argv)
+    for index, token in enumerate(items):
+        if token.startswith("--output="):
+            if token.split("=", 1)[1] == "-":
+                return True
+        elif token in ("-o", "--output") and index + 1 < len(items):
+            if items[index + 1] == "-":
+                return True
+    return False
 
 
 # ---------------------------------------------------------------------------
@@ -1354,6 +1572,56 @@ def retries_arg(raw: str) -> int:
     if not 0 <= value <= 10:
         raise argparse.ArgumentTypeError("retries must be between 0 and 10")
     return value
+
+
+def grep_arg(raw: str) -> str:
+    """Validate a --grep regular expression at parse time."""
+    try:
+        re.compile(raw)
+    except re.error as exc:
+        raise argparse.ArgumentTypeError(
+            f"invalid --grep pattern: {exc}"
+        ) from None
+    return raw
+
+
+def sha256_arg(raw: str) -> str:
+    """Validate a SHA-256 fingerprint (64 hex characters)."""
+    value = raw.strip().lower()
+    if not re.fullmatch(r"[0-9a-f]{64}", value):
+        raise argparse.ArgumentTypeError(
+            "sha256 must be exactly 64 hexadecimal characters"
+        )
+    return value
+
+
+def days_arg(raw: str) -> int:
+    try:
+        value = int(raw)
+    except ValueError:
+        raise argparse.ArgumentTypeError(
+            f"days must be an integer, got {raw!r}"
+        ) from None
+    if not 0 <= value <= 3650:
+        raise argparse.ArgumentTypeError("days must be between 0 and 3650")
+    return value
+
+
+def period_arg(raw: str) -> str:
+    """Parse a look-back period like 7d / 24h / 30m / 2w into an ISO cutoff."""
+    match = re.fullmatch(r"(\d+)\s*([smhdw]?)", raw.strip().lower())
+    if not match:
+        raise argparse.ArgumentTypeError(
+            f"invalid period {raw!r} (use e.g. 7d, 24h, 30m, 2w; "
+            "m = minutes, bare number = days)"
+        )
+    amount = int(match.group(1))
+    if amount <= 0:
+        raise argparse.ArgumentTypeError("period must be greater than 0")
+    unit = match.group(2) or "d"
+    seconds = amount * {"s": 1, "m": 60, "h": 3600, "d": 86400, "w": 604800}[unit]
+    cutoff = datetime.now(timezone.utc) - timedelta(seconds=seconds)
+    return cutoff.isoformat(timespec="seconds")
 
 
 def _normalize_argv(argv: Sequence[str]) -> list[str]:
@@ -1423,6 +1691,9 @@ def build_parser() -> argparse.ArgumentParser:
             "  watch     poll and report only newly observed names\n"
             "  history   view locally stored observations\n"
             "  export    export stored history to txt/json/csv\n"
+            "  lookup    fetch one certificate by SHA-256 fingerprint\n"
+            "  expiry    show history certificates expiring soon\n"
+            "  stats     summary statistics for local history\n"
             "  sources   list available public CT sources\n"
             "\n"
             "examples:\n"
@@ -1431,9 +1702,17 @@ def build_parser() -> argparse.ArgumentParser:
             "  python3 ct_monitor.py scan --domains-file domains.txt\n"
             "  python3 ct_monitor.py watch example.com --interval 300\n"
             "  python3 ct_monitor.py example.com --watch --interval 300\n"
-            "  python3 ct_monitor.py history example.com\n"
+            "  python3 ct_monitor.py watch example.com --once --fail-on-new\n"
+            "  python3 ct_monitor.py scan example.com --grep '^api'\n"
+            "  python3 ct_monitor.py scan example.com -o - --format json\n"
+            "  python3 ct_monitor.py history example.com --since 7d\n"
+            "  python3 ct_monitor.py expiry --days 30\n"
+            "  python3 ct_monitor.py stats\n"
+            "  python3 ct_monitor.py lookup --sha256 <64-hex-chars>\n"
             "  python3 ct_monitor.py export example.com -o names.json\n"
-            "  python3 ct_monitor.py scan example.com -o names.csv\n"
+            "\n"
+            "exit codes: 0 ok, 1 error, 2 usage, 10 new names found "
+            "(watch --once --fail-on-new), 130 interrupted\n"
             "\n"
             f"{DISCLAIMER}\n"
             "\n"
@@ -1480,6 +1759,11 @@ def build_parser() -> argparse.ArgumentParser:
         help=f"poll interval for --watch (default: {DEFAULT_INTERVAL}, "
              f"minimum: {MIN_INTERVAL})",
     )
+    p_scan.add_argument(
+        "--grep", type=grep_arg, default=None, metavar="REGEX",
+        help="only show names matching this regular expression "
+             "(case-insensitive)",
+    )
 
     p_watch = sub.add_parser(
         "watch",
@@ -1512,6 +1796,21 @@ def build_parser() -> argparse.ArgumentParser:
         "-f", "--format", choices=OUTPUT_FORMATS, default=None,
         help="export format: txt, json, or csv (default: txt)",
     )
+    p_watch.add_argument(
+        "--grep", type=grep_arg, default=None, metavar="REGEX",
+        help="only track names matching this regular expression "
+             "(case-insensitive)",
+    )
+    p_watch.add_argument(
+        "--once", action="store_true",
+        help="check exactly once and exit instead of looping "
+             "(baseline if history is empty, otherwise report new names)",
+    )
+    p_watch.add_argument(
+        "--fail-on-new", action="store_true",
+        help="with --once: exit with code 10 when new names are found "
+             "(for scripts/CI)",
+    )
 
     p_history = sub.add_parser(
         "history",
@@ -1527,6 +1826,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_history.add_argument(
         "--limit", type=int, default=200, metavar="N",
         help="maximum names to show per domain (default: 200)",
+    )
+    p_history.add_argument(
+        "--since", type=period_arg, default=None, metavar="PERIOD",
+        help="only names first seen within this period "
+             "(e.g. 7d, 24h, 30m, 2w; bare number = days)",
     )
 
     p_export = sub.add_parser(
@@ -1547,6 +1851,44 @@ def build_parser() -> argparse.ArgumentParser:
     p_export.add_argument(
         "-f", "--format", choices=OUTPUT_FORMATS, default=None,
         help="export format (default: inferred from extension, else txt)",
+    )
+
+    p_lookup = sub.add_parser(
+        "lookup",
+        parents=[common],
+        help="look up one certificate by SHA-256 fingerprint",
+        description="Fetch a single certificate from the CT source by its "
+                    "SHA-256 fingerprint and show all of its names plus "
+                    "certificate details.",
+    )
+    p_lookup.add_argument(
+        "--sha256", type=sha256_arg, required=True, metavar="HEX",
+        help="certificate SHA-256 fingerprint (64 hex characters)",
+    )
+
+    p_expiry = sub.add_parser(
+        "expiry",
+        parents=[common],
+        help="show history certificates expiring soon",
+        description="List certificates recorded in the local history that "
+                    "expire (or have expired) within N days, most urgent "
+                    "first.",
+    )
+    p_expiry.add_argument(
+        "domains", nargs="*", metavar="DOMAIN", type=domain_arg,
+        help="restrict to these domains (default: all tracked domains)",
+    )
+    p_expiry.add_argument(
+        "--days", type=days_arg, default=30, metavar="N",
+        help="look-ahead window in days (default: 30)",
+    )
+
+    sub.add_parser(
+        "stats",
+        parents=[common],
+        help="summary statistics for local history",
+        description="Show totals and recent additions from the local "
+                    "SQLite history database.",
     )
 
     sub.add_parser(
@@ -1587,19 +1929,34 @@ def _fetch_domains(
             ui.error(f"{domain}: {exc}")
             failures += 1
             continue
-        results[domain] = aggregate_names(records, domain)
+        entries = aggregate_names(records, domain)
+        grep = getattr(args, "grep", None)
+        if grep:
+            rx = re.compile(grep, re.IGNORECASE)
+            entries = [e for e in entries if rx.search(e.name)]
+        results[domain] = entries
     return results, failures
 
 
 def _print_results(
-    results: dict[str, list[NameEntry]], ui: "UI", *, new: bool = False
+    results: dict[str, list[NameEntry]],
+    ui: "UI",
+    *,
+    new: bool = False,
+    grep: str | None = None,
 ) -> None:
     for domain, entries in results.items():
         if not entries:
-            ui.warn(
-                f"No certificate names found for {domain} in public CT "
-                "records."
-            )
+            if grep:
+                ui.info(
+                    f"{domain}: no certificate names matched --grep "
+                    f"{grep!r}"
+                )
+            else:
+                ui.warn(
+                    f"No certificate names found for {domain} in public CT "
+                    "records."
+                )
             continue
         ui.records_table(domain, entries, new=new)
 
@@ -1638,9 +1995,8 @@ def cmd_scan(args: argparse.Namespace, ui: "UI") -> int:
     if not results:
         raise CTError("all lookups failed - no results to show")
 
-    _print_results(results, ui)
+    _print_results(results, ui, grep=getattr(args, "grep", None))
     ui.summary("Scan summary", _summary_lines(results, source.name))
-    ui.disclaimer()
 
     db = open_history(args, ui, required=False)
     if db is not None:
@@ -1655,7 +2011,202 @@ def cmd_scan(args: argparse.Namespace, ui: "UI") -> int:
     return 1 if failures else 0
 
 
+def cmd_watch_once(args: argparse.Namespace, ui: "UI") -> int:
+    """Single scripted check for `watch --once`.
+
+    Establishes a baseline when history is empty for a domain, otherwise
+    reports only names not yet recorded. With --fail-on-new, exits with
+    EXIT_NEW_NAMES (10) when anything new appeared - handy for cron/CI.
+    """
+    domains = collect_domains(args)
+    source = get_source(args.source)
+    fmt = resolve_format(args)
+    if args.output and args.output != "-":
+        validate_output_path(args.output)
+
+    db = open_history(args, ui, required=False)
+    try:
+        known: dict[str, set[str]] = (
+            {d: db.known_names(d) for d in domains}
+            if db is not None
+            else {d: set() for d in domains}
+        )
+        ui.info(
+            f"Single check: {source.name} for {len(domains)} domain(s) ..."
+        )
+        results, failures = _fetch_domains(domains, source, args, ui)
+        if not results:
+            raise CTError("all lookups failed - no results to show")
+
+        any_new = False
+        for domain, entries in results.items():
+            names = {e.name for e in entries}
+            if not known[domain]:
+                ui.success(
+                    f"Baseline established: {domain}: {len(names)} name(s)."
+                )
+                ui.note(
+                    "Run again later (or use full watch mode) to detect "
+                    "new names."
+                )
+            else:
+                new_names = names - known[domain]
+                if new_names:
+                    any_new = True
+                    fresh = [e for e in entries if e.name in new_names]
+                    ui.success(
+                        f"{domain}: {len(new_names)} newly discovered "
+                        "name(s):"
+                    )
+                    ui.records_table(domain, fresh, new=True)
+                else:
+                    ui.info(
+                        f"{domain}: no new names "
+                        f"({len(known[domain])} tracked)."
+                    )
+            known[domain] = known[domain] | names
+            if db is not None:
+                db.record_entries(domain, entries)
+
+        if args.output:
+            export_results(results, fmt, args.output, ui)
+
+        if any_new and getattr(args, "fail_on_new", False):
+            return EXIT_NEW_NAMES
+        return 1 if failures else 0
+    finally:
+        if db is not None:
+            db.close()
+
+
+def cmd_lookup(args: argparse.Namespace, ui: "UI") -> int:
+    """Look up a single certificate by SHA-256 fingerprint (passive)."""
+    source = get_source(args.source)
+    if not isinstance(source, CrtShSource):
+        raise CTError(
+            f"source {source.name!r} does not support fingerprint lookup"
+        )
+    ui.info(f"Looking up SHA-256 {args.sha256} on {source.name} ...")
+    records = source.fetch_by_sha256(
+        args.sha256, timeout=args.timeout, retries=args.retries, ui=ui
+    )
+    if not records:
+        ui.warn(
+            "No certificate found for that fingerprint in the public log."
+        )
+        return 0
+    entries = aggregate_names(records, "")
+    ui.records_table(f"Certificate {args.sha256[:16]}\u2026", entries)
+    first = records[0]
+    ui.summary(
+        "Certificate details",
+        [
+            ("SHA-256", args.sha256),
+            ("Issuer", first.issuer or "-"),
+            ("Valid from", first.not_before or "-"),
+            ("Valid until", first.not_after or "-"),
+            ("Cert ID", first.cert_id or "-"),
+            ("Names", str(len(entries))),
+            ("Source", first.source),
+            ("Observed", format_observed(first.observed_at)),
+        ],
+    )
+    return 0
+
+
+def cmd_expiry(args: argparse.Namespace, ui: "UI") -> int:
+    """Show certificates from local history expiring within N days."""
+    db = open_history(args, ui, required=True)
+    assert db is not None
+    try:
+        domains = list(args.domains) if args.domains else None
+        rows = db.expiring(args.days, domains)
+        if not rows:
+            scope = (
+                f" for {', '.join(domains)}" if domains else ""
+            )
+            ui.info(
+                f"No certificates in history expire within {args.days} "
+                f"day(s){scope}."
+            )
+            return 0
+        ui.expiry_table(rows, args.days)
+        expired = sum(1 for row in rows if int(row["days_left"]) < 0)
+        urgent = sum(
+            1 for row in rows if 0 <= int(row["days_left"]) <= 7
+        )
+        ui.summary(
+            "Expiry summary",
+            [
+                ("Window", f"next {args.days} day(s)"),
+                ("Matches", str(len(rows))),
+                ("Already expired", str(expired)),
+                ("Expiring in <= 7 days", str(urgent)),
+                (
+                    "Most urgent",
+                    f"{rows[0]['domain']} {rows[0]['name']} "
+                    f"({rows[0]['days_left']} days)",
+                ),
+            ],
+        )
+        return 0
+    finally:
+        db.close()
+
+
+def cmd_stats(args: argparse.Namespace, ui: "UI") -> int:
+    """Summary statistics for the local history database."""
+    db = open_history(args, ui, required=True)
+    assert db is not None
+    try:
+        overview = db.domains_overview()
+        if not overview:
+            ui.warn("History is empty - run a scan or watch first.")
+            return 0
+        total_names = sum(int(row["names"]) for row in overview)
+        wildcards = db.count_wildcards()
+        first_seen = min(str(row["first_seen"]) for row in overview)
+        last_seen = max(str(row["last_seen"]) for row in overview)
+        week_ago = (
+            datetime.now(timezone.utc) - timedelta(days=7)
+        ).isoformat(timespec="seconds")
+        recent_count = db.count_since(week_ago)
+        ui.summary(
+            "History statistics",
+            [
+                ("Domains", str(len(overview))),
+                ("Names tracked", f"{total_names} ({wildcards} wildcard)"),
+                ("First observation", format_observed(first_seen)),
+                ("Last observation", format_observed(last_seen)),
+                ("Added in last 7 days", str(recent_count)),
+            ],
+        )
+        recent = db.recent_additions(week_ago, limit=15)
+        if recent:
+            ui.simple_table(
+                "New in the last 7 days",
+                ["Domain", "Name", "First seen"],
+                [
+                    [
+                        row["domain"],
+                        row["name"],
+                        format_observed(row["first_seen"]),
+                    ]
+                    for row in recent
+                ],
+            )
+        else:
+            ui.note("No new names observed in the last 7 days.")
+        return 0
+    finally:
+        db.close()
+
+
 def cmd_watch(args: argparse.Namespace, ui: "UI") -> int:
+    if getattr(args, "fail_on_new", False) and not getattr(args, "once", False):
+        raise CTError("--fail-on-new requires --once")
+    if getattr(args, "once", False):
+        return cmd_watch_once(args, ui)
     domains = collect_domains(args)
     source = get_source(args.source)
     fmt = resolve_format(args)
@@ -1678,7 +2229,6 @@ def cmd_watch(args: argparse.Namespace, ui: "UI") -> int:
         f"Watch mode: {source.name}, interval {args.interval}s, "
         f"{len(domains)} domain(s). Press Ctrl+C to stop."
     )
-    ui.disclaimer()
 
     try:
         while True:
@@ -1765,7 +2315,6 @@ def cmd_watch(args: argparse.Namespace, ui: "UI") -> int:
         ui.success("Stopped by user.")
         for domain in domains:
             ui.info(f"{domain}: {len(known[domain])} unique name(s) tracked.")
-        ui.disclaimer()
         if db is not None:
             db.close()
         return 0
@@ -1800,7 +2349,9 @@ def cmd_history(args: argparse.Namespace, ui: "UI") -> int:
 
         listed = 0
         for domain in args.domains:
-            rows = db.names_for(domain, args.limit)
+            rows = db.names_for(
+                domain, args.limit, since=getattr(args, "since", None)
+            )
             if not rows:
                 ui.warn(f"No history for {domain}.")
                 continue
@@ -1888,6 +2439,12 @@ def run(args: argparse.Namespace, ui: "UI") -> int:
         return cmd_export(args, ui)
     if command == "sources":
         return cmd_sources(args, ui)
+    if command == "lookup":
+        return cmd_lookup(args, ui)
+    if command == "expiry":
+        return cmd_expiry(args, ui)
+    if command == "stats":
+        return cmd_stats(args, ui)
     raise CTError(f"unknown command: {command!r}")
 
 
@@ -1899,7 +2456,10 @@ def run(args: argparse.Namespace, ui: "UI") -> int:
 def main(argv: Sequence[str] | None = None) -> int:
     raw = list(sys.argv[1:] if argv is None else argv)
     argv_list = _normalize_argv(raw)
-    ui = make_ui("--no-color" in raw)
+    ui = make_ui(
+        "--no-color" in raw,
+        to_stderr=stdout_export_requested(argv_list),
+    )
     ui.banner(__version__)
     parser = build_parser()
     exit_code = 0

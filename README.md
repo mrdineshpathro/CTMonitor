@@ -1,164 +1,281 @@
-# CT Monitor
+# CT Monitor — Passive Certificate Transparency Monitor
 
-![CT Monitor](logo.png)
+![CT Monitor logo](logo.png)
 
-**CT Monitor** is a passive Certificate Transparency (CT) monitor for the
-terminal. It discovers certificate names associated with domains you supply by
-reading **public CT records** (default source: [crt.sh](https://crt.sh/)).
+**v2.1.0** — a passive, stdlib-first CLI that discovers certificate names for
+your domains from public Certificate Transparency (CT) logs, monitors them for
+new discoveries, and keeps a local SQLite history.
 
-It performs **no** DNS brute forcing, port scanning, crawling, exploitation, or
-any other active reconnaissance — it only queries public certificate
-transparency logs, sequentially and politely.
+- **Passive only** — CT log queries, no DNS brute forcing, no port scanning,
+  no crawling, no exploitation.
+- **Respects source limits** — polite pacing between queries, retries with
+  exponential backoff on 429/timeouts, never hammers the source.
+- **Plain `python3`** — stdlib only; Rich is an *optional* pretty-printer.
 
-## Features
+## New in v2.1
 
-- **Commands:** `scan` (default), `watch`, `history`, `export`, `sources`
-- **Multiple domains** on the command line or via `--domains-file FILE`
-- Correct normalization/deduplication, newline-separated SAN parsing,
-  wildcard handling, and genuine-subdomain matching
-  (`example.com` matches `app.example.com`, never `notexample.com`)
-- **Certificate details** per name: issuer, validity dates, certificate ID,
-  plus the CT source and observation time
-- **Optional local SQLite history** — watch mode reports only names newly
-  observed after its initial baseline (even across restarts)
-- **Exports:** TXT, JSON, CSV — never containing terminal color codes
-- **Retries/backoff** with jitter, request timeouts, clear messages for
-  network errors, malformed responses, HTTP 429, and clean Ctrl+C handling
-- **Rich UI when available** (panels, tables, cyan headings, green new
-  findings, amber wildcards/warnings, red errors) with a plain-text fallback
-- `--no-color`, `NO_COLOR`, and automatic color-off when output is redirected
+| Feature | What it does |
+| --- | --- |
+| `watch --once --fail-on-new` | Single scripted check; exit code **10** when new names appear (cron/CI friendly) |
+| `--grep REGEX` | Filter scan/watch output to names matching a regular expression |
+| `-o -` | Export JSON/CSV/TXT to **stdout** while all UI chatter moves to stderr — pipe-clean |
+| `expiry` | Certificates in local history expiring (or expired) within N days, most urgent first |
+| `stats` | History totals + names added in the last 7 days |
+| `lookup --sha256 HEX` | Fetch one certificate by fingerprint and show **all** of its names + details |
+| `history --since PERIOD` | Only names first seen within `7d`, `24h`, `30m`, `2w`, … |
 
-## Requirements
-
-- Python **3.10+** (Kali's stock `python3` works; core is standard-library
-  only — nothing to `pip install` for basic use)
-- Optional, recommended: **Rich** for the polished interface
-
-### Kali Linux setup
+## Kali Linux quick start
 
 ```bash
-git clone https://github.com/mrdineshpathro/CTMonitor.git
-cd CTMonitor
-chmod +x ct_monitor.py
-
-# Optional but recommended - the Rich UI:
+# 1. Optional but recommended: Rich pretty output
 sudo apt install -y python3-rich
-# ...or with pip:
-pip3 install --break-system-packages rich
+#    (no apt? fallback: pip install --break-system-packages rich)
+
+# 2. Run — stdlib only otherwise
+python3 ct_monitor.py example.com
 ```
 
-## Usage
+No API keys, no accounts, no credentials — CT logs are public.
+
+## Commands
+
+```
+scan      scan domains once for CT names (default command)
+watch     poll periodically; report only newly observed names
+history   view locally stored observations
+export    export stored history to txt/json/csv
+lookup    fetch one certificate by SHA-256 fingerprint
+expiry    show history certificates expiring soon
+stats     summary statistics for local history
+sources   list available public CT sources
+```
+
+`python3 ct_monitor.py example.com` still works — a bare domain is treated as
+`scan`.
+
+### Scan
 
 ```bash
-# Scan one domain once (classic form - 'scan' is the default command)
-python3 ct_monitor.py example.com
-
-# Explicit command, multiple domains, or a domains file
-python3 ct_monitor.py scan example.com other.org
+python3 ct_monitor.py example.com other.org
 python3 ct_monitor.py scan --domains-file domains.txt
-
-# Watch mode: first cycle = baseline, later cycles report ONLY new names
-python3 ct_monitor.py watch example.com --interval 300
-python3 ct_monitor.py example.com --watch --interval 300   # legacy form
-
-# View local history / export stored results
-python3 ct_monitor.py history
-python3 ct_monitor.py history example.com
-python3 ct_monitor.py export example.com -o names.json
-python3 ct_monitor.py export -o all.csv --format csv
-
-# Scan and export in one go (format inferred from the extension)
-python3 ct_monitor.py scan example.com -o names.txt
-python3 ct_monitor.py scan example.com -o names.json --format json
-
-# List registered CT sources; disable colors; pick another history file
-python3 ct_monitor.py sources
-python3 ct_monitor.py scan example.com --no-color
-python3 ct_monitor.py watch example.com --db ./my_history.db
-python3 ct_monitor.py scan example.com --no-history   # no SQLite writes
+python3 ct_monitor.py scan example.com --grep '^api'        # only api.* names
+python3 ct_monitor.py scan example.com --watch --interval 300
 ```
 
-`python3 ct_monitor.py --help` (and each subcommand's `--help`) documents all
-options: `--timeout`, `--retries`, `--interval` (minimum 60 s), `--source`,
-`--output/--format`, `--no-history`, `--db`.
+Useful options: `--timeout SECONDS`, `--retries N` (backoff on 429/timeouts),
+`--source crt.sh`, `--no-history`, `--db PATH`, `-o FILE`, `-f txt|json|csv`.
 
-## Local history (SQLite)
+### Watch (continuous and one-shot)
 
-By default, scan and watch results are recorded in
-`~/.local/share/ctmonitor/ctmonitor.db` (override with `--db PATH`, disable
-with `--no-history`). The `history` command shows tracked domains and names
-(first seen, last seen, observation count); the `export` command writes them
-to TXT/JSON/CSV. In watch mode the stored baseline means a restarted watch
-does not re-report names it has already seen.
+```bash
+# Continuous: prints only names not seen before (green); Ctrl+C exits cleanly
+python3 ct_monitor.py watch example.com --interval 300
 
-## CT sources
+# One-shot for scripts/CI: baseline first run, report new names after that
+python3 ct_monitor.py watch example.com --once --fail-on-new
+echo $?    # 10 = new names found, 0 = clean, 1 = error
+```
 
-`crt.sh` is the default and only source registered today. Sources are
-pluggable: subclass `CTSource`, implement `fetch()`, and register it in the
-`SOURCES` registry — see `python3 ct_monitor.py sources`. Public sources are
-queried sequentially with pauses, exponential backoff on transient errors,
-and a minimum watch interval; **rate limits and terms of service are
-respected and never bypassed.**
+`watch --once` compares against your local history (it establishes a baseline
+when a domain has no history yet). `--fail-on-new` requires `--once`.
+
+### Pipe-clean exports (`-o -`)
+
+With `-o -` every banner, table, and status line moves to **stderr**, so stdout
+carries only the exported data:
+
+```bash
+python3 ct_monitor.py scan example.com -o - --format json | jq '.results'
+python3 ct_monitor.py scan example.com -o - --format csv  | column -s, -t
+```
+
+### History, expiry, stats
+
+```bash
+python3 ct_monitor.py history example.com                 # all known names
+python3 ct_monitor.py history example.com --since 7d      # first seen ≤ 7 days
+python3 ct_monitor.py expiry --days 30                    # expiring soon
+python3 ct_monitor.py expiry example.com --days 7         # per-domain
+python3 ct_monitor.py stats                               # totals + recent adds
+python3 ct_monitor.py export example.com -o names.json
+```
+
+History is stored in SQLite at `~/.local/share/ctmonitor/ctmonitor.db`
+(override with `--db PATH`, disable with `--no-history`).
+
+### Fingerprint lookup
+
+```bash
+python3 ct_monitor.py lookup --sha256 <64-hex-characters>
+```
+
+Shows every name on that exact certificate (no domain filter — a fingerprint
+identifies one certificate) plus issuer, validity window, and cert ID.
+
+## Exit codes
+
+| Code | Meaning |
+| --- | --- |
+| 0 | Success (including Ctrl+C during watch) |
+| 1 | Error (network, rate limited, malformed response, history failure) |
+| 2 | Usage error (bad domain, interval, regex, fingerprint, output path) |
+| 10 | New names found — `watch --once --fail-on-new` |
+| 130 | Interrupted (SIGINT outside watch) |
+
+## Output & colors
+
+- Rich output when installed: cyan headings, green new findings, amber
+  wildcards/warnings, red errors/expiry ≤ 7 days.
+- Colors disable automatically on `--no-color`, `NO_COLOR=1`, or when output
+  is redirected/piped.
+- Without Rich (or with `--no-color`) everything prints as clean aligned plain
+  text — install Rich with `sudo apt install -y python3-rich`.
+- TXT/JSON/CSV exports are always ANSI-free plain strings.
+
+## Rate limits & ethics
+
+CT Monitor sends a handful of read-only queries to public CT logs with a
+polite pause between them and exponential backoff on 429/timeouts. It does not
+bypass rate limits, does not brute-force DNS, does not scan ports, and does not
+crawl websites. Use it only on domains you own or are authorized to monitor.
 
 ## Testing
-
-The test suite mocks all HTTP — it never contacts real services:
 
 ```bash
 python3 -m unittest test_ct_monitor -v
 ```
 
-51 tests cover domain/name validation, wildcard and lookalike filtering,
-aggregation, crt.sh parsing, retry/429/malformed/network error paths, all
-three export formats (ANSI-free), SQLite history merging, watch baseline vs.
-new-name reporting, CLI validation, and Rich/plain UI behavior.
+69 tests — all network mocked (no real CT queries), covering normalization,
+aggregation, HTTP error paths, exports, SQLite history, every command,
+validation, and the v2.1 features (grep, stdout export, watch-once exit 10,
+expiry, stats, lookup, `--since`).
 
-## Sample terminal output
+## Sample output
 
-Rich interface (shown with colors disabled so it survives copy-paste;
-colors are on by default in a terminal):
+Rich scan (colors auto-off when piped; `COLUMNS=100`):
 
 ```text
-╭───────────────────────────── ct_monitor v2.0.0 ──────────────────────────────╮
-│                             C T   M O N I T O R                              │
-│                   Passive Certificate Transparency Monitor                   │
-╰──────────────────────────────────────────────────────────────────────────────╯
+╭─────────────────────────────── ct_monitor v2.1.0 ────────────────────────────────╮
+│                                       C T   M O N I T O R                        │
+│                             Passive Certificate Transparency Monitor             │
+╰──────────────────────────────────────────────────────────────────────────────────╯
 [*] Querying crt.sh for: example.com
   query pattern: %.example.com
   query pattern: example.com
-                                  example.com
+                                    example.com
 
-  Name              W   Issuer          Valid from   Valid until   Certs   ID
- ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
-  example.com       -   Let's Encrypt   2026-09-12   2027-01-30        2   101
-  *.example.com     *   Let's Encrypt   2026-09-12   2026-12-11        1   101
-  api.example.com   -   Let's Encrypt   2026-10-01   2026-12-30        1   102
-  app.example.com   -   Let's Encrypt   2026-09-12   2026-12-11        1   101
-  mail.example.com  -   Let's Encrypt   2026-08-15   2026-11-13        1   106
-  www.example.com   -   Let's Encrypt   2026-08-15   2026-11-13        1   106
+  Name               W   Issuer          Valid from   Valid until   Certs   ID
+ ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━
+  example.com        -   Let's Encrypt   2026-10-01   2027-01-01        1   424242
+  *.example.com      *   Let's Encrypt   2026-10-01   2027-01-01        1   424242
+  api.example.com    -   Let's Encrypt   2026-10-01   2027-02-08        2   424242
+  app.example.com    -   Let's Encrypt   2026-10-01   2027-01-01        1   424242
+  mail.example.com   -   Let's Encrypt   2026-10-01   2027-01-01        1   424242
+  www.example.com    -   Let's Encrypt   2026-10-01   2027-01-01        1   424242
 
-     Source: crt.sh  |  Observed: 2026-12-01 10:14:33 UTC  |  * = wildcard
-╭─ Scan summary ───────────────────────────────────────────────────────────────╮
-│ Source: crt.sh                                                               │
-│ Observed: 2026-12-01 10:14:33 UTC                                            │
-│ Domains: 1                                                                   │
-│ Names: 6 (1 wildcard)                                                        │
-│ example.com: 6 names (1 wildcard)                                            │
-╰──────────────────────────────────────────────────────────────────────────────╯
-Note: CT records are public records and may be incomplete; they do not prove
-that a domain is currently live or controlled by the user.
-╭─ notes & links ──────────────────────────────────────────────────────────────╮
-│ Note: CT records are public records and may be incomplete; they do not prove │
-│ that a domain is currently live or controlled by the user.                   │
-│                                                                              │
-│ GitHub: https://github.com/mrdineshpathro                                    │
-│ Instagram: https://www.instagram.com/mr_dineshpatro                          │
-│ Buy me a coffee: https://buymeacoffee.com/mrdineshpathro                     │
-╰──────────────────────────────────────────────────────────────────────────────╯
+       Source: crt.sh  |  Observed: 2026-12-01 10:58:21 UTC  |  * = wildcard
+╭─ Scan summary ───────────────────────────────────────────────────────────────────╮
+│ Source: crt.sh                                                                   │
+│ Observed: 2026-12-01 10:58:21 UTC                                                │
+│ Domains: 1                                                                       │
+│ Names: 6 (1 wildcard)                                                            │
+│ example.com: 6 names (1 wildcard)                                                │
+╰──────────────────────────────────────────────────────────────────────────────────╯
+╭─ notes & links ──────────────────────────────────────────────────────────────────╮
+│ Note: CT records are public records and may be incomplete; they do not prove that │
+│ a domain is currently live or controlled by the user.                            │
+│                                                                                  │
+│ GitHub: https://github.com/mrdineshpathro                                        │
+│ Instagram: https://www.instagram.com/mr_dineshpatro                              │
+│ Buy me a coffee: https://buymeacoffee.com/mrdineshpathro                         │
+╰──────────────────────────────────────────────────────────────────────────────────╯
 ```
 
-Without Rich (or with `--no-color`) the same information is printed as clean
-aligned plain text.
+`watch --once --fail-on-new` (plain UI, exit code 10):
+
+```text
+==============================================================
+  C T   M O N I T O R
+  Passive Certificate Transparency Monitor v2.1.0
+==============================================================
+[*] Single check: crt.sh for 1 domain(s) ...
+[*] Querying crt.sh for: example.com
+  query pattern: %.example.com
+  query pattern: example.com
+[+] example.com: 5 newly discovered name(s):
+
+  example.com
+  Name              W  Issuer         Valid from  Valid until  Certs  ID
+  ----------------  -  -------------  ----------  -----------  -----  ------
+  example.com       -  Let's Encrypt  2026-10-01  2027-01-01   1      424242
+  *.example.com     *  Let's Encrypt  2026-10-01  2027-01-01   1      424242
+  api.example.com   -  Let's Encrypt  2026-10-01  2027-02-08   2      424242
+  mail.example.com  -  Let's Encrypt  2026-10-01  2027-01-01   1      424242
+  www.example.com   -  Let's Encrypt  2026-10-01  2027-01-01   1      424242
+  Source: crt.sh  |  Observed: 2026-12-01 10:49:03 UTC  |  green = new  |  * = wildcard
+
+--------------------------------------------------------------
+Note: CT records are public records and may be incomplete;
+they do not prove that a domain is currently live or
+controlled by the user.
+GitHub: https://github.com/mrdineshpathro
+Instagram: https://www.instagram.com/mr_dineshpatro
+Buy me a coffee: https://buymeacoffee.com/mrdineshpathro
+```
+
+`expiry --days 30` (plain UI):
+
+```text
+  Expiring certificates
+  Domain       Name                   Expires     Days  Issuer
+  -----------  ---------------------  ----------  ----  -------------
+  example.com  old.example.com        2026-11-21  -11   Let's Encrypt
+  example.com  soon.example.com       2026-12-06  4     Let's Encrypt
+  example.com  *.staging.example.com  2026-12-13  11    Let's Encrypt
+  example.com  mid.example.com        2026-12-21  19    Let's Encrypt
+  Window: next 30 day(s)  |  red <= 7 days, amber <= 30 days, negative = already expired
+
+  Expiry summary
+  ----------------------------------------------
+  Window                next 30 day(s)
+  Matches               4
+  Already expired       1
+  Expiring in <= 7 days 1
+  Most urgent           example.com old.example.com (-11 days)
+```
+
+`lookup --sha256 …` (plain UI):
+
+```text
+[*] Looking up SHA-256 abab…ab on crt.sh ...
+  query: sha256 fingerprint lookup
+
+  Certificate abababababababab…
+  Name                W  Issuer         Valid from  Valid until  Certs  ID
+  ------------------  -  -------------  ----------  -----------  -----  ------
+  api.example.com     -  Let's Encrypt  2026-10-01  2026-12-31   1      999001
+  app.example.com     -  Let's Encrypt  2026-10-01  2026-12-31   1      999001
+  portal.example.com  -  Let's Encrypt  2026-10-01  2026-12-31   1      999001
+  Source: crt.sh  |  Observed: 2026-12-01 10:49:03 UTC
+
+  Certificate details
+  ----------------------------------------------
+  SHA-256      abababababababababababababababababababababababababababababababab
+  Issuer       C=US, O=Let's Encrypt, CN=R11
+  Valid from   2026-10-01T00:00:00
+  Valid until  2026-12-31T23:59:59
+  Cert ID      999001
+  Names        3
+  Source       crt.sh
+  Observed     2026-12-01 10:49:03 UTC
+```
+
+Pipe-clean JSON (`-o - --format json`):
+
+```bash
+$ python3 ct_monitor.py scan example.com -o - --format json | jq '.results | keys'
+["example.com"]
+```
 
 ## Important note
 

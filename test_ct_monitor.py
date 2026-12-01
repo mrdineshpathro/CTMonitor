@@ -867,5 +867,355 @@ class MainWiringTests(unittest.TestCase):
         self.assertTrue(ui.no_color)
 
 
+# ---------------------------------------------------------------------------
+# v2.1: --grep filtering
+# ---------------------------------------------------------------------------
+
+
+class GrepTests(unittest.TestCase):
+    def test_scan_grep_filters_names(self) -> None:
+        ui, out, _ = plain_ui()
+        args = parse(
+            ["scan", "example.com", "--grep", "^api", "--no-color",
+             "--retries", "0", "--no-history"]
+        )
+        with mock.patch.object(m, "http_get", fake_http_static), \
+                mock.patch.object(m.time, "sleep"):
+            rc = m.run(args, ui)
+        self.assertEqual(rc, 0)
+        text = out.getvalue()
+        self.assertIn("api.example.com", text)
+        self.assertNotIn("www.example.com", text)
+        self.assertNotIn("notexample.com", text)
+
+    def test_scan_grep_no_match_message(self) -> None:
+        ui, out, _ = plain_ui()
+        args = parse(
+            ["scan", "example.com", "--grep", "^nomatch", "--no-color",
+             "--retries", "0", "--no-history"]
+        )
+        with mock.patch.object(m, "http_get", fake_http_static), \
+                mock.patch.object(m.time, "sleep"):
+            rc = m.run(args, ui)
+        self.assertEqual(rc, 0)
+        self.assertIn("no certificate names matched", out.getvalue())
+
+    def test_invalid_grep_rejected_at_parse_time(self) -> None:
+        with self.assertRaises(SystemExit):
+            parse(["scan", "example.com", "--grep", "["])
+
+
+# ---------------------------------------------------------------------------
+# v2.1: -o - clean stdout export
+# ---------------------------------------------------------------------------
+
+
+class StdoutExportTests(unittest.TestCase):
+    def test_stdout_export_requested_detection(self) -> None:
+        self.assertTrue(
+            m.stdout_export_requested(["scan", "x.com", "-o", "-"])
+        )
+        self.assertTrue(m.stdout_export_requested(["--output=-"]))
+        self.assertFalse(
+            m.stdout_export_requested(["scan", "x.com", "-o", "f.json"])
+        )
+
+    def test_stdout_export_json_is_pipe_clean(self) -> None:
+        ui, ui_out, ui_err = plain_ui()
+        stdout = io.StringIO()
+        with mock.patch.object(m, "make_ui", return_value=ui), \
+                mock.patch.object(m, "http_get", fake_http_static), \
+                mock.patch.object(m.time, "sleep"), \
+                redirect_stdout(stdout):
+            rc = m.main(
+                ["scan", "example.com", "--no-color", "--retries", "0",
+                 "--no-history", "-o", "-", "--format", "json"]
+            )
+        self.assertEqual(rc, 0, ui_err.getvalue())
+        data = json.loads(stdout.getvalue())  # stdout is pure JSON
+        self.assertIn("example.com", data["results"])
+        # Banner/tables went to the UI stream, not stdout.
+        self.assertNotIn("C T   M O N I T O R", stdout.getvalue())
+        self.assertIn("Exported", ui_out.getvalue())
+
+
+# ---------------------------------------------------------------------------
+# v2.1: watch --once / --fail-on-new
+# ---------------------------------------------------------------------------
+
+
+class WatchOnceTests(unittest.TestCase):
+    def test_once_establishes_baseline_without_history(self) -> None:
+        ui, out, _ = plain_ui()
+        args = parse(
+            ["watch", "example.com", "--once", "--retries", "0",
+             "--no-history", "--no-color"]
+        )
+        with mock.patch.object(m, "http_get", fake_http_static), \
+                mock.patch.object(m.time, "sleep"):
+            rc = m.run(args, ui)
+        self.assertEqual(rc, 0)
+        self.assertIn("Baseline established: example.com", out.getvalue())
+
+    def test_once_reports_new_and_exit_code_10(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = Path(tmp) / "hist.db"
+            with m.HistoryDB(db_path) as db:
+                db.record_entries(
+                    "example.com",
+                    [m.NameEntry(
+                        name="app.example.com", base="example.com",
+                        wildcard=False, certs=1, source="crt.sh",
+                        observed_at="2026-11-01T10:00:00+00:00",
+                    )],
+                )
+            ui, out, _ = plain_ui()
+            args = parse(
+                ["watch", "example.com", "--once", "--fail-on-new",
+                 "--retries", "0", "--db", str(db_path), "--no-color"]
+            )
+            with mock.patch.object(m, "http_get", fake_http_static), \
+                    mock.patch.object(m.time, "sleep"):
+                rc = m.run(args, ui)
+            self.assertEqual(rc, m.EXIT_NEW_NAMES)
+            text = out.getvalue()
+            self.assertIn("newly discovered", text)
+            self.assertIn("api.example.com", text)
+            self.assertNotIn("notexample.com", text)
+
+            # Second run against the updated history: nothing new.
+            ui2, out2, _ = plain_ui()
+            with mock.patch.object(m, "http_get", fake_http_static), \
+                    mock.patch.object(m.time, "sleep"):
+                rc2 = m.run(args, ui2)
+            self.assertEqual(rc2, 0)
+            self.assertIn("no new names", out2.getvalue())
+
+    def test_fail_on_new_requires_once(self) -> None:
+        ui, _, _ = plain_ui()
+        args = parse(
+            ["watch", "example.com", "--fail-on-new", "--retries", "0",
+             "--no-history", "--no-color"]
+        )
+        with self.assertRaises(m.CTError) as ctx:
+            m.run(args, ui)
+        self.assertIn("--fail-on-new requires --once", str(ctx.exception))
+
+
+# ---------------------------------------------------------------------------
+# v2.1: expiry / stats / history --since
+# ---------------------------------------------------------------------------
+
+
+class ExpiryStatsTests(unittest.TestCase):
+    @staticmethod
+    def _entry(name: str, not_after: str, **over: object) -> m.NameEntry:
+        base: dict = dict(
+            name=name,
+            base=name.lstrip("*."),
+            wildcard=name.startswith("*."),
+            certs=1,
+            source="crt.sh",
+            observed_at="2026-12-01T10:00:00+00:00",
+            issuer="C=US, O=Test CA, CN=Test",
+            not_after=not_after,
+        )
+        base.update(over)
+        return m.NameEntry(**base)  # type: ignore[arg-type]
+
+    def _seed(self, db_path: Path) -> None:
+        now = m.datetime.now(m.timezone.utc)
+        iso = lambda days: (now + m.timedelta(days=days)).isoformat(
+            timespec="seconds"
+        )
+        recent = (now - m.timedelta(hours=1)).isoformat(timespec="seconds")
+        with m.HistoryDB(db_path) as db:
+            db.record_entries("example.com", [
+                self._entry("old.example.com", iso(-10),
+                            observed_at=recent),
+                self._entry("soon.example.com", iso(5),
+                            observed_at=recent),
+                self._entry("mid.example.com", iso(20),
+                            observed_at=recent),
+                self._entry("far.example.com", iso(400),
+                            observed_at=recent),
+            ])
+
+    def test_expiry_window_and_order(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = Path(tmp) / "hist.db"
+            self._seed(db_path)
+            ui, out, _ = plain_ui()
+            args = parse(
+                ["expiry", "--days", "30", "--db", str(db_path),
+                 "--no-color"]
+            )
+            rc = m.run(args, ui)
+            self.assertEqual(rc, 0)
+            text = out.getvalue()
+            self.assertIn("Expiring certificates", text)
+            self.assertIn("old.example.com", text)
+            self.assertIn("soon.example.com", text)
+            self.assertIn("mid.example.com", text)
+            self.assertNotIn("far.example.com", text)
+            # Most urgent (already expired) listed first.
+            self.assertLess(
+                text.index("old.example.com"), text.index("soon.example.com")
+            )
+            self.assertIn("Expiry summary", text)
+
+    def test_expiry_no_matches(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = Path(tmp) / "hist.db"
+            now = m.datetime.now(m.timezone.utc)
+            far = (now + m.timedelta(days=400)).isoformat(timespec="seconds")
+            with m.HistoryDB(db_path) as db:
+                db.record_entries(
+                    "example.com", [self._entry("far.example.com", far)]
+                )
+            ui, out, _ = plain_ui()
+            args = parse(
+                ["expiry", "--days", "30", "--db", str(db_path),
+                 "--no-color"]
+            )
+            rc = m.run(args, ui)
+            self.assertEqual(rc, 0)
+            self.assertIn(
+                "No certificates in history expire within 30 day(s)",
+                out.getvalue(),
+            )
+
+    def test_expiry_domain_filter(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = Path(tmp) / "hist.db"
+            self._seed(db_path)
+            ui, out, _ = plain_ui()
+            args = parse(
+                ["expiry", "other.org", "--days", "30",
+                 "--db", str(db_path), "--no-color"]
+            )
+            rc = m.run(args, ui)
+            self.assertEqual(rc, 0)
+            self.assertIn("No certificates in history expire", out.getvalue())
+
+    def test_stats_summary_and_recent_table(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = Path(tmp) / "hist.db"
+            self._seed(db_path)
+            ui, out, _ = plain_ui()
+            args = parse(["stats", "--db", str(db_path), "--no-color"])
+            rc = m.run(args, ui)
+            self.assertEqual(rc, 0)
+            text = out.getvalue()
+            self.assertIn("History statistics", text)
+            self.assertIn("Names tracked", text)
+            self.assertIn("4 (0 wildcard)", text)
+            self.assertIn("New in the last 7 days", text)
+            self.assertIn("soon.example.com", text)
+
+    def test_stats_empty_history(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = Path(tmp) / "hist.db"
+            with m.HistoryDB(db_path):
+                pass
+            ui, out, _ = plain_ui()
+            args = parse(["stats", "--db", str(db_path), "--no-color"])
+            rc = m.run(args, ui)
+            self.assertEqual(rc, 0)
+            self.assertIn("History is empty", out.getvalue())
+
+    def test_history_since_filter(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = Path(tmp) / "hist.db"
+            now = m.datetime.now(m.timezone.utc)
+            recent_iso = (now - m.timedelta(days=1)).isoformat(
+                timespec="seconds"
+            )
+            stale_iso = (now - m.timedelta(days=180)).isoformat(
+                timespec="seconds"
+            )
+            with m.HistoryDB(db_path) as db:
+                db.record_entries("example.com", [
+                    m.NameEntry(
+                        name="recent.example.com", base="example.com",
+                        wildcard=False, certs=1, source="crt.sh",
+                        observed_at=recent_iso,
+                    ),
+                    m.NameEntry(
+                        name="stale.example.com", base="example.com",
+                        wildcard=False, certs=1, source="crt.sh",
+                        observed_at=stale_iso,
+                    ),
+                ])
+            ui, out, _ = plain_ui()
+            args = parse(
+                ["history", "example.com", "--since", "7d",
+                 "--db", str(db_path), "--no-color"]
+            )
+            rc = m.run(args, ui)
+            self.assertEqual(rc, 0)
+            text = out.getvalue()
+            self.assertIn("recent.example.com", text)
+            self.assertNotIn("stale.example.com", text)
+
+    def test_invalid_period_rejected(self) -> None:
+        with self.assertRaises(SystemExit):
+            parse(["history", "--since", "xyz"])
+
+
+# ---------------------------------------------------------------------------
+# v2.1: lookup by SHA-256 fingerprint
+# ---------------------------------------------------------------------------
+
+
+LOOKUP_ROWS = [
+    {
+        "id": 555,
+        "issuer_name": "C=US, O=Example CA, CN=Example CA",
+        "name_value": "app.example.com\napi.example.net",
+        "common_name": "app.example.com",
+        "not_before": "2026-01-01T00:00:00",
+        "not_after": "2026-04-01T00:00:00",
+        "sha256": "ab" * 32,
+    },
+]
+
+
+class LookupTests(unittest.TestCase):
+    def test_lookup_shows_all_cert_names_and_details(self) -> None:
+        ui, out, _ = plain_ui()
+        digest = "ab" * 32
+        args = parse(
+            ["lookup", "--sha256", digest, "--no-color", "--retries", "0"]
+        )
+        with mock.patch.object(
+            m, "http_get", return_value=json.dumps(LOOKUP_ROWS).encode()
+        ) as http:
+            rc = m.run(args, ui)
+        self.assertEqual(rc, 0)
+        # No domain filter on a fingerprint lookup: both SANs are shown.
+        text = out.getvalue()
+        self.assertIn("app.example.com", text)
+        self.assertIn("api.example.net", text)
+        self.assertIn("Certificate details", text)
+        self.assertIn("Example CA", text)
+        self.assertIn("555", text)
+        self.assertIn("sha256=" + digest, http.call_args[0][0])
+
+    def test_lookup_no_match(self) -> None:
+        ui, out, _ = plain_ui()
+        args = parse(
+            ["lookup", "--sha256", "cd" * 32, "--no-color", "--retries", "0"]
+        )
+        with mock.patch.object(m, "http_get", return_value=b"[]"):
+            rc = m.run(args, ui)
+        self.assertEqual(rc, 0)
+        self.assertIn("No certificate found", out.getvalue())
+
+    def test_lookup_bad_fingerprint_rejected(self) -> None:
+        with self.assertRaises(SystemExit):
+            parse(["lookup", "--sha256", "zz"])
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
